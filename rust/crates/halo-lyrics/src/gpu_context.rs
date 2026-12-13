@@ -47,10 +47,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE,
     GetWindowDisplayAffinity, GetWindowLongW, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW,
     IsWindowVisible, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SetWindowPos, ShowWindow, UnregisterClassW, WDA_EXCLUDEFROMCAPTURE,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST,
-    WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SWP_NOACTIVATE, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_SETTINGCHANGE, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 #[cfg_attr(debug_assertions, allow(unused_imports))]
 use windows::core::Error as WinError;
@@ -63,6 +63,26 @@ use crate::overlay::d2d_classic::{
 use crate::overlay::{FallbackReason, GpuFaultInjection, OverlayContent, RendererBackendKind};
 
 const GPU_OVERLAY_CLASS_NAME: PCWSTR = w!("HaloGpuLyricsOverlayClass");
+static GPU_CLASS_ONCE: std::sync::Once = std::sync::Once::new();
+
+fn register_gpu_overlay_class() {
+    GPU_CLASS_ONCE.call_once(|| {
+        // SAFETY: Registers shared process window class once cleanly across parallel test threads.
+        unsafe {
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(gpu_overlay_wnd_proc),
+                hInstance: hinst.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: GPU_OVERLAY_CLASS_NAME,
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+        }
+    });
+}
 const D2DERR_RECREATE_TARGET_HR: HRESULT = HRESULT(0x8899_000Cu32 as i32);
 
 thread_local! {
@@ -176,10 +196,9 @@ impl FaultInjectionController {
 /// Hardware/WARP Direct3D 11 + DXGI + Direct2D 1.1 + DirectComposition presentation engine.
 pub struct GpuPresentationContext {
     hwnd: HWND,
-    class_atom: u16,
     owner_thread_id: u32,
     backend: RendererBackendKind,
-    _d3d_device: ID3D11Device,
+    d3d_device: ID3D11Device,
     d3d_context: ID3D11DeviceContext,
     _blend_state: ID3D11BlendState,
     swap_chain: IDXGISwapChain1,
@@ -188,7 +207,7 @@ pub struct GpuPresentationContext {
     dcomp_device: IDCompositionDevice,
     _dcomp_target: IDCompositionTarget,
     _dcomp_visual: IDCompositionVisual,
-    _d2d_factory: ID2D1Factory1,
+    d2d_factory: ID2D1Factory1,
     _d2d_device: ID2D1Device,
     d2d_dc: ID2D1DeviceContext,
     d2d_rt: ID2D1RenderTarget,
@@ -206,22 +225,12 @@ unsafe impl Send for GpuPresentationContext {}
 
 impl GpuPresentationContext {
     /// Creates an independent GPU overlay HWND and binds DirectComposition + Direct2D.
-    /// Attempts hardware D3D11 first, then WARP if hardware fails or fault-injected.
+    /// Attempts hardware D3D11 + DComp first, then WARP + DComp if any step fails.
     pub fn initialize(faults: &mut FaultInjectionController) -> Result<Self, InitFailure> {
+        register_gpu_overlay_class();
         // SAFETY: Executed on dedicated STA Win32 thread; COM/Win32 resources released cleanly on Drop.
         unsafe {
             let hinst = GetModuleHandleW(None).unwrap_or_default();
-            let wc = WNDCLASSEXW {
-                cbSize: size_of::<WNDCLASSEXW>() as u32,
-                style: CS_HREDRAW | CS_VREDRAW,
-                lpfnWndProc: Some(gpu_overlay_wnd_proc),
-                hInstance: hinst.into(),
-                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-                lpszClassName: GPU_OVERLAY_CLASS_NAME,
-                ..Default::default()
-            };
-            let class_atom = RegisterClassExW(&wc);
-
             let ex_style = WS_EX_NOREDIRECTIONBITMAP
                 | WS_EX_TRANSPARENT
                 | WS_EX_TOPMOST
@@ -242,41 +251,79 @@ impl GpuPresentationContext {
                 Some(hinst.into()),
                 None,
             ) else {
-                if class_atom != 0 {
-                    let _ = UnregisterClassW(GPU_OVERLAY_CLASS_NAME, Some(hinst.into()));
-                }
                 return Err(InitFailure {
                     reason: FallbackReason::HardwareAndWarpFailed,
                     hr_code: -1,
                 });
             };
             if hwnd.0.is_null() {
-                if class_atom != 0 {
-                    let _ = UnregisterClassW(GPU_OVERLAY_CLASS_NAME, Some(hinst.into()));
-                }
                 return Err(InitFailure {
                     reason: FallbackReason::HardwareAndWarpFailed,
                     hr_code: -1,
                 });
             }
 
-            let cleanup_hwnd = |h: HWND, atom: u16| {
-                let _ = DestroyWindow(h);
-                if atom != 0 {
-                    let _ = UnregisterClassW(GPU_OVERLAY_CLASS_NAME, Some(hinst.into()));
-                }
+            let attempts = [
+                (
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    RendererBackendKind::GpuHardwareDComp,
+                    faults.take_if(GpuFaultInjection::ForceHardwareFail),
+                ),
+                (
+                    D3D_DRIVER_TYPE_WARP,
+                    RendererBackendKind::GpuWarpDComp,
+                    faults.take_if(GpuFaultInjection::ForceWarpFail),
+                ),
+            ];
+
+            let mut last_err = InitFailure {
+                reason: FallbackReason::HardwareAndWarpFailed,
+                hr_code: DXGI_ERROR_DEVICE_REMOVED.0,
             };
 
-            let (d3d_device, d3d_context, backend) = match create_d3d11_device(faults) {
-                Ok(triple) => triple,
-                Err(err) => {
-                    cleanup_hwnd(hwnd, class_atom);
-                    return Err(err);
+            for (driver, backend, skipped) in attempts {
+                if skipped {
+                    continue;
                 }
-            };
+                match Self::try_init_pipeline(hwnd, driver, backend, faults) {
+                    Ok(mut ctx) => {
+                        if let Err(err) = ctx.bind_backbuffer_to_d2d(96.0) {
+                            last_err = InitFailure {
+                                reason: FallbackReason::SwapchainInitFailed,
+                                hr_code: err.code().0,
+                            };
+                            ctx.hwnd = HWND::default();
+                            continue;
+                        }
+                        return Ok(ctx);
+                    }
+                    Err(err) => {
+                        // Advance through [Hardware, WARP] before giving up to ClassicFallback.
+                        last_err = err;
+                    }
+                }
+            }
+
+            let _ = DestroyWindow(hwnd);
+            Err(last_err)
+        }
+    }
+
+    unsafe fn try_init_pipeline(
+        hwnd: HWND,
+        driver: windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE,
+        backend: RendererBackendKind,
+        faults: &mut FaultInjectionController,
+    ) -> Result<Self, InitFailure> {
+        // SAFETY: Valid HWND on owning STA thread; waitable handle closed cleanly on early exit.
+        unsafe {
+            let (d3d_device, d3d_context) =
+                create_single_d3d11_driver(driver).map_err(|hr| InitFailure {
+                    reason: FallbackReason::HardwareAndWarpFailed,
+                    hr_code: hr.0,
+                })?;
 
             let Ok(blend_state) = create_premultiplied_blend_state(&d3d_device) else {
-                cleanup_hwnd(hwnd, class_atom);
                 return Err(InitFailure {
                     reason: FallbackReason::HardwareAndWarpFailed,
                     hr_code: -1,
@@ -284,48 +331,35 @@ impl GpuPresentationContext {
             };
 
             if faults.take_if(GpuFaultInjection::ForceSwapchainFail) {
-                cleanup_hwnd(hwnd, class_atom);
                 return Err(InitFailure {
                     reason: FallbackReason::SwapchainInitFailed,
                     hr_code: DXGI_ERROR_DEVICE_REMOVED.0,
                 });
             }
 
-            let Ok(dxgi_device) = d3d_device.cast::<IDXGIDevice>() else {
-                cleanup_hwnd(hwnd, class_atom);
-                return Err(InitFailure {
+            let dxgi_device: IDXGIDevice = d3d_device.cast().map_err(|e| InitFailure {
+                reason: FallbackReason::SwapchainInitFailed,
+                hr_code: e.code().0,
+            })?;
+            let dxgi_adapter: IDXGIAdapter = dxgi_device.GetAdapter().map_err(|e| InitFailure {
+                reason: FallbackReason::SwapchainInitFailed,
+                hr_code: e.code().0,
+            })?;
+            let dxgi_factory: IDXGIFactory2 =
+                dxgi_adapter.GetParent().map_err(|e| InitFailure {
                     reason: FallbackReason::SwapchainInitFailed,
-                    hr_code: -1,
-                });
-            };
-            let Ok(dxgi_adapter): Result<IDXGIAdapter, _> = dxgi_device.GetAdapter() else {
-                cleanup_hwnd(hwnd, class_atom);
-                return Err(InitFailure {
-                    reason: FallbackReason::SwapchainInitFailed,
-                    hr_code: -1,
-                });
-            };
-            let Ok(dxgi_factory): Result<IDXGIFactory2, _> = dxgi_adapter.GetParent() else {
-                cleanup_hwnd(hwnd, class_atom);
-                return Err(InitFailure {
-                    reason: FallbackReason::SwapchainInitFailed,
-                    hr_code: -1,
-                });
-            };
+                    hr_code: e.code().0,
+                })?;
 
             let init_w = 16u32;
             let init_h = 16u32;
             let (swap_chain, swapchain_flags) =
-                match create_composition_swapchain(&dxgi_factory, &d3d_device, init_w, init_h) {
-                    Ok(sc) => sc,
-                    Err(hr) => {
-                        cleanup_hwnd(hwnd, class_atom);
-                        return Err(InitFailure {
-                            reason: FallbackReason::SwapchainInitFailed,
-                            hr_code: hr.0,
-                        });
-                    }
-                };
+                create_composition_swapchain(&dxgi_factory, &d3d_device, init_w, init_h).map_err(
+                    |hr| InitFailure {
+                        reason: FallbackReason::SwapchainInitFailed,
+                        hr_code: hr.0,
+                    },
+                )?;
 
             let waitable_handle = if (swapchain_flags
                 & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32)
@@ -339,11 +373,14 @@ impl GpuPresentationContext {
                 None
             };
 
-            if faults.take_if(GpuFaultInjection::ForceDCompFail) {
-                if let Some(h) = waitable_handle {
+            let close_waitable = |wh: Option<HANDLE>| {
+                if let Some(h) = wh {
                     let _ = CloseHandle(h);
                 }
-                cleanup_hwnd(hwnd, class_atom);
+            };
+
+            if faults.take_if(GpuFaultInjection::ForceDCompFail) {
+                close_waitable(waitable_handle);
                 return Err(InitFailure {
                     reason: FallbackReason::DirectCompositionFailed,
                     hr_code: -1,
@@ -353,30 +390,21 @@ impl GpuPresentationContext {
             let Ok(dcomp_device): Result<IDCompositionDevice, _> =
                 DCompositionCreateDevice(&dxgi_device)
             else {
-                if let Some(h) = waitable_handle {
-                    let _ = CloseHandle(h);
-                }
-                cleanup_hwnd(hwnd, class_atom);
+                close_waitable(waitable_handle);
                 return Err(InitFailure {
                     reason: FallbackReason::DirectCompositionFailed,
                     hr_code: -1,
                 });
             };
             let Ok(dcomp_target) = dcomp_device.CreateTargetForHwnd(hwnd, true) else {
-                if let Some(h) = waitable_handle {
-                    let _ = CloseHandle(h);
-                }
-                cleanup_hwnd(hwnd, class_atom);
+                close_waitable(waitable_handle);
                 return Err(InitFailure {
                     reason: FallbackReason::DirectCompositionFailed,
                     hr_code: -1,
                 });
             };
             let Ok(dcomp_visual) = dcomp_device.CreateVisual() else {
-                if let Some(h) = waitable_handle {
-                    let _ = CloseHandle(h);
-                }
-                cleanup_hwnd(hwnd, class_atom);
+                close_waitable(waitable_handle);
                 return Err(InitFailure {
                     reason: FallbackReason::DirectCompositionFailed,
                     hr_code: -1,
@@ -386,10 +414,7 @@ impl GpuPresentationContext {
                 || dcomp_target.SetRoot(&dcomp_visual).is_err()
                 || dcomp_device.Commit().is_err()
             {
-                if let Some(h) = waitable_handle {
-                    let _ = CloseHandle(h);
-                }
-                cleanup_hwnd(hwnd, class_atom);
+                close_waitable(waitable_handle);
                 return Err(InitFailure {
                     reason: FallbackReason::DirectCompositionFailed,
                     hr_code: -1,
@@ -399,20 +424,14 @@ impl GpuPresentationContext {
             let Ok(d2d_factory) =
                 D2D1CreateFactory::<ID2D1Factory1>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
             else {
-                if let Some(h) = waitable_handle {
-                    let _ = CloseHandle(h);
-                }
-                cleanup_hwnd(hwnd, class_atom);
+                close_waitable(waitable_handle);
                 return Err(InitFailure {
                     reason: FallbackReason::DirectCompositionFailed,
                     hr_code: -1,
                 });
             };
             let Ok(d2d_device) = d2d_factory.CreateDevice(&dxgi_device) else {
-                if let Some(h) = waitable_handle {
-                    let _ = CloseHandle(h);
-                }
-                cleanup_hwnd(hwnd, class_atom);
+                close_waitable(waitable_handle);
                 return Err(InitFailure {
                     reason: FallbackReason::DirectCompositionFailed,
                     hr_code: -1,
@@ -420,20 +439,14 @@ impl GpuPresentationContext {
             };
             let Ok(d2d_dc) = d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
             else {
-                if let Some(h) = waitable_handle {
-                    let _ = CloseHandle(h);
-                }
-                cleanup_hwnd(hwnd, class_atom);
+                close_waitable(waitable_handle);
                 return Err(InitFailure {
                     reason: FallbackReason::DirectCompositionFailed,
                     hr_code: -1,
                 });
             };
             let Ok(d2d_rt) = d2d_dc.cast::<ID2D1RenderTarget>() else {
-                if let Some(h) = waitable_handle {
-                    let _ = CloseHandle(h);
-                }
-                cleanup_hwnd(hwnd, class_atom);
+                close_waitable(waitable_handle);
                 return Err(InitFailure {
                     reason: FallbackReason::DirectCompositionFailed,
                     hr_code: -1,
@@ -442,32 +455,25 @@ impl GpuPresentationContext {
             d2d_dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
             let Some(brushes) = ClassicBrushes::create(&d2d_rt) else {
-                if let Some(h) = waitable_handle {
-                    let _ = CloseHandle(h);
-                }
-                cleanup_hwnd(hwnd, class_atom);
+                close_waitable(waitable_handle);
                 return Err(InitFailure {
                     reason: FallbackReason::DirectCompositionFailed,
                     hr_code: -1,
                 });
             };
             let Some(dwrite) = ClassicDWriteEngine::create() else {
-                if let Some(h) = waitable_handle {
-                    let _ = CloseHandle(h);
-                }
-                cleanup_hwnd(hwnd, class_atom);
+                close_waitable(waitable_handle);
                 return Err(InitFailure {
                     reason: FallbackReason::DirectCompositionFailed,
                     hr_code: -1,
                 });
             };
 
-            let mut ctx = Self {
+            Ok(Self {
                 hwnd,
-                class_atom,
                 owner_thread_id: GetCurrentThreadId(),
                 backend,
-                _d3d_device: d3d_device,
+                d3d_device,
                 d3d_context,
                 _blend_state: blend_state,
                 swap_chain,
@@ -476,7 +482,7 @@ impl GpuPresentationContext {
                 dcomp_device,
                 _dcomp_target: dcomp_target,
                 _dcomp_visual: dcomp_visual,
-                _d2d_factory: d2d_factory,
+                d2d_factory,
                 _d2d_device: d2d_device,
                 d2d_dc,
                 d2d_rt,
@@ -487,16 +493,7 @@ impl GpuPresentationContext {
                 height_px: init_h,
                 dpi: 96.0,
                 has_presented_first_frame: false,
-            };
-
-            if let Err(err) = ctx.bind_backbuffer_to_d2d(96.0) {
-                return Err(InitFailure {
-                    reason: FallbackReason::SwapchainInitFailed,
-                    hr_code: err.code().0,
-                });
-            }
-
-            Ok(ctx)
+            })
         }
     }
 
@@ -514,6 +511,30 @@ impl GpuPresentationContext {
 
     pub fn waitable_handle(&self) -> Option<HANDLE> {
         self.waitable_handle
+    }
+
+    pub fn d3d_device(&self) -> &ID3D11Device {
+        &self.d3d_device
+    }
+
+    pub fn d3d_context(&self) -> &ID3D11DeviceContext {
+        &self.d3d_context
+    }
+
+    pub fn d2d_factory(&self) -> &ID2D1Factory1 {
+        &self.d2d_factory
+    }
+
+    pub fn d2d_dc(&self) -> &ID2D1DeviceContext {
+        &self.d2d_dc
+    }
+
+    pub fn d2d_rt(&self) -> &ID2D1RenderTarget {
+        &self.d2d_rt
+    }
+
+    pub fn dpi(&self) -> f32 {
+        self.dpi
     }
 
     pub fn swapchain_flags(&self) -> u32 {
@@ -596,12 +617,14 @@ impl GpuPresentationContext {
 
     fn resize_if_needed(
         &mut self,
-        geom: &ClassicBoxGeometry,
+        width_px: i32,
+        height_px: i32,
+        dpi: f32,
         faults: &mut FaultInjectionController,
     ) -> Result<(), HRESULT> {
-        let target_w = geom.width_px.max(16) as u32;
-        let target_h = geom.height_px.max(16) as u32;
-        let dpi_changed = (geom.dpi - self.dpi).abs() > 0.1;
+        let target_w = width_px.max(16) as u32;
+        let target_h = height_px.max(16) as u32;
+        let dpi_changed = (dpi - self.dpi).abs() > 0.1;
         if target_w == self.width_px && target_h == self.height_px && !dpi_changed {
             return Ok(());
         }
@@ -631,8 +654,7 @@ impl GpuPresentationContext {
 
             self.width_px = target_w;
             self.height_px = target_h;
-            self.bind_backbuffer_to_d2d(geom.dpi)
-                .map_err(|e| e.code())?;
+            self.bind_backbuffer_to_d2d(dpi).map_err(|e| e.code())?;
             let _ = self.dcomp_device.Commit();
         }
         Ok(())
@@ -668,7 +690,7 @@ impl GpuPresentationContext {
             }
         }
 
-        if let Err(hr) = self.resize_if_needed(&geom, faults) {
+        if let Err(hr) = self.resize_if_needed(geom.width_px, geom.height_px, geom.dpi, faults) {
             if is_device_lost_hr(hr) {
                 return PresentOutcome::DeviceLost {
                     reason: FallbackReason::ResizeExhausted,
@@ -729,6 +751,117 @@ impl GpuPresentationContext {
         }
     }
 
+    /// Presents an arbitrary Direct2D surface onto the composition swapchain cleanly for diagnostic
+    /// verification and future animated Stage 3/4 styles (preserving waitable/resize/device-loss rules).
+    pub fn render_and_present_custom<F>(
+        &mut self,
+        rect_px: (i32, i32, i32, i32),
+        faults: &mut FaultInjectionController,
+        qpc_freq: u64,
+        mut draw_fn: F,
+    ) -> PresentOutcome
+    where
+        F: FnMut(
+            &ID3D11Device,
+            &ID3D11DeviceContext,
+            &ID2D1Factory1,
+            &ID2D1DeviceContext,
+            &ID2D1RenderTarget,
+            f32,
+        ),
+    {
+        if faults.take_if(GpuFaultInjection::ForceDeviceRemovedOnce)
+            || faults.take_if(GpuFaultInjection::ForceDeviceRemovedPersistent)
+        {
+            return PresentOutcome::DeviceLost {
+                reason: FallbackReason::DeviceLostExhausted,
+                hr_code: DXGI_ERROR_DEVICE_REMOVED.0,
+            };
+        }
+
+        let cpu_t0 = qpc_now();
+        // SAFETY: Queries monitor DPI for owned HWND on dedicated overlay thread.
+        let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(self.hwnd) as f32 }.max(96.0);
+        let target_w = rect_px.2.max(16);
+        let target_h = rect_px.3.max(16);
+
+        if self.has_presented_first_frame
+            && let Some(waitable) = self.waitable_handle
+        {
+            // SAFETY: Non-infinite bounded wait preventing runaway present backlog.
+            unsafe {
+                let _ = WaitForSingleObjectEx(waitable, 32, false);
+            }
+        }
+
+        if let Err(hr) = self.resize_if_needed(target_w, target_h, dpi, faults) {
+            if is_device_lost_hr(hr) {
+                return PresentOutcome::DeviceLost {
+                    reason: FallbackReason::ResizeExhausted,
+                    hr_code: hr.0,
+                };
+            }
+            return PresentOutcome::TransientFailure;
+        }
+
+        // SAFETY: All COM pointers are owned exclusively by this dedicated thread.
+        unsafe {
+            self.d2d_rt.SetDpi(dpi, dpi);
+            self.d2d_rt.BeginDraw();
+            draw_fn(
+                &self.d3d_device,
+                &self.d3d_context,
+                &self.d2d_factory,
+                &self.d2d_dc,
+                &self.d2d_rt,
+                dpi,
+            );
+            if let Err(e) = self.d2d_rt.EndDraw(None, None) {
+                if is_device_lost_hr(e.code()) || e.code() == D2DERR_RECREATE_TARGET_HR {
+                    return PresentOutcome::DeviceLost {
+                        reason: FallbackReason::DeviceLostExhausted,
+                        hr_code: e.code().0,
+                    };
+                }
+                return PresentOutcome::TransientFailure;
+            }
+            let cpu_t1 = qpc_now();
+
+            if !self.is_visible() {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                rect_px.0,
+                rect_px.1,
+                target_w,
+                target_h,
+                SWP_NOACTIVATE,
+            );
+
+            let present_t0 = qpc_now();
+            let hr = self.swap_chain.Present(1, DXGI_PRESENT(0));
+            let present_t1 = qpc_now();
+
+            if hr.is_err() && hr != windows::Win32::Foundation::DXGI_STATUS_OCCLUDED {
+                if is_device_lost_hr(hr) {
+                    return PresentOutcome::DeviceLost {
+                        reason: FallbackReason::DeviceLostExhausted,
+                        hr_code: hr.0,
+                    };
+                }
+                return PresentOutcome::TransientFailure;
+            }
+            self.has_presented_first_frame = true;
+
+            PresentOutcome::Presented {
+                cpu_render_us: qpc_elapsed_us(cpu_t0, cpu_t1, qpc_freq),
+                present_wait_us: qpc_elapsed_us(present_t0, present_t1, qpc_freq),
+            }
+        }
+    }
+
     pub fn shutdown(&mut self) {
         self.hide();
         // SAFETY: Deterministic reverse-order teardown strictly on owning thread.
@@ -742,11 +875,6 @@ impl GpuPresentationContext {
             }
             if !self.hwnd.0.is_null() && GetCurrentThreadId() == self.owner_thread_id {
                 let _ = DestroyWindow(self.hwnd);
-                if self.class_atom != 0 {
-                    let hinst = GetModuleHandleW(None).unwrap_or_default();
-                    let _ = UnregisterClassW(GPU_OVERLAY_CLASS_NAME, Some(hinst.into()));
-                    self.class_atom = 0;
-                }
                 self.hwnd = HWND::default();
             }
         }
@@ -765,30 +893,48 @@ fn is_device_lost_hr(hr: HRESULT) -> bool {
         || hr == D2DERR_RECREATE_TARGET_HR
 }
 
-unsafe fn create_d3d11_device(
-    faults: &mut FaultInjectionController,
-) -> Result<(ID3D11Device, ID3D11DeviceContext, RendererBackendKind), InitFailure> {
+unsafe fn create_single_d3d11_driver(
+    driver: windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE,
+) -> std::result::Result<(ID3D11Device, ID3D11DeviceContext), HRESULT> {
     let feature_levels = [
         D3D_FEATURE_LEVEL_11_1,
         D3D_FEATURE_LEVEL_11_0,
         D3D_FEATURE_LEVEL_10_1,
         D3D_FEATURE_LEVEL_10_0,
     ];
+    let mut device = None;
+    let mut ctx = None;
+    let mut fl = D3D_FEATURE_LEVEL::default();
+    let base_flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
 
-    let try_driver = |driver| -> WinResult<(ID3D11Device, ID3D11DeviceContext)> {
-        let mut device = None;
-        let mut ctx = None;
-        let mut fl = D3D_FEATURE_LEVEL::default();
-        let base_flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    // SAFETY: Creates D3D11 device with BGRA support + debug layer when available in Debug builds.
+    #[cfg(debug_assertions)]
+    let mut res = unsafe {
+        D3D11CreateDevice(
+            None,
+            driver,
+            Default::default(),
+            base_flags | D3D11_CREATE_DEVICE_DEBUG,
+            Some(&feature_levels),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            Some(&mut fl),
+            Some(&mut ctx),
+        )
+    };
+    #[cfg(not(debug_assertions))]
+    let mut res = Err(WinError::from(HRESULT(-1)));
 
-        // SAFETY: Creates D3D11 device with BGRA support + debug layer when available in Debug builds.
-        #[cfg(debug_assertions)]
-        let mut res = unsafe {
+    if res.is_err() {
+        device = None;
+        ctx = None;
+        // SAFETY: Falls back cleanly to non-debug D3D11 device creation.
+        res = unsafe {
             D3D11CreateDevice(
                 None,
                 driver,
                 Default::default(),
-                base_flags | D3D11_CREATE_DEVICE_DEBUG,
+                base_flags,
                 Some(&feature_levels),
                 D3D11_SDK_VERSION,
                 Some(&mut device),
@@ -796,47 +942,9 @@ unsafe fn create_d3d11_device(
                 Some(&mut ctx),
             )
         };
-        #[cfg(not(debug_assertions))]
-        let mut res = Err(WinError::from(HRESULT(-1)));
-
-        if res.is_err() {
-            device = None;
-            ctx = None;
-            // SAFETY: Falls back cleanly to non-debug D3D11 device creation.
-            res = unsafe {
-                D3D11CreateDevice(
-                    None,
-                    driver,
-                    Default::default(),
-                    base_flags,
-                    Some(&feature_levels),
-                    D3D11_SDK_VERSION,
-                    Some(&mut device),
-                    Some(&mut fl),
-                    Some(&mut ctx),
-                )
-            };
-        }
-        res?;
-        Ok((device.unwrap(), ctx.unwrap()))
-    };
-
-    if !faults.take_if(GpuFaultInjection::ForceHardwareFail)
-        && let Ok((dev, ctx)) = try_driver(D3D_DRIVER_TYPE_HARDWARE)
-    {
-        return Ok((dev, ctx, RendererBackendKind::GpuHardwareDComp));
     }
-
-    if !faults.take_if(GpuFaultInjection::ForceWarpFail)
-        && let Ok((dev, ctx)) = try_driver(D3D_DRIVER_TYPE_WARP)
-    {
-        return Ok((dev, ctx, RendererBackendKind::GpuWarpDComp));
-    }
-
-    Err(InitFailure {
-        reason: FallbackReason::HardwareAndWarpFailed,
-        hr_code: DXGI_ERROR_DEVICE_REMOVED.0,
-    })
+    res.map_err(|e| e.code())?;
+    Ok((device.unwrap(), ctx.unwrap()))
 }
 
 unsafe fn create_premultiplied_blend_state(device: &ID3D11Device) -> WinResult<ID3D11BlendState> {
