@@ -1,4 +1,5 @@
 #include "HaloBridge.hpp"
+#include "../audio/MusicSyncClock.hpp"
 #include "../media/MediaSessionWatcher.hpp"
 
 #include <algorithm>
@@ -16,6 +17,20 @@ static_assert(sizeof(HaloBridgeDiagnostics) == 136, "HaloBridgeDiagnostics ABI s
 static_assert(alignof(HaloBridgeDiagnostics) == 8, "HaloBridgeDiagnostics ABI alignment mismatch");
 static_assert(sizeof(HaloLyricsState) == 160, "HaloLyricsState ABI size mismatch");
 static_assert(alignof(HaloLyricsState) == 8, "HaloLyricsState ABI alignment mismatch");
+static_assert(sizeof(HaloAudioBeatSnapshot) == 32, "HaloAudioBeatSnapshot ABI size mismatch");
+static_assert(alignof(HaloAudioBeatSnapshot) == 4, "HaloAudioBeatSnapshot ABI alignment mismatch");
+static_assert(offsetof(HaloAudioBeatSnapshot, struct_size) == 0, "HaloAudioBeatSnapshot.struct_size offset");
+static_assert(offsetof(HaloAudioBeatSnapshot, phase) == 4, "HaloAudioBeatSnapshot.phase offset");
+static_assert(offsetof(HaloAudioBeatSnapshot, bloom) == 8, "HaloAudioBeatSnapshot.bloom offset");
+static_assert(offsetof(HaloAudioBeatSnapshot, energy) == 12, "HaloAudioBeatSnapshot.energy offset");
+static_assert(offsetof(HaloAudioBeatSnapshot, beat_pulse) == 16, "HaloAudioBeatSnapshot.beat_pulse offset");
+static_assert(offsetof(HaloAudioBeatSnapshot, bpm) == 20, "HaloAudioBeatSnapshot.bpm offset");
+static_assert(offsetof(HaloAudioBeatSnapshot, is_playing) == 24, "HaloAudioBeatSnapshot.is_playing offset");
+static_assert(offsetof(HaloAudioBeatSnapshot, reserved) == 25, "HaloAudioBeatSnapshot.reserved offset");
+static_assert(sizeof(HaloOverlayDiagnostics) == 176, "HaloOverlayDiagnostics ABI size mismatch");
+static_assert(alignof(HaloOverlayDiagnostics) == 8, "HaloOverlayDiagnostics ABI alignment mismatch");
+static_assert(offsetof(HaloOverlayDiagnostics, overlay_thread_id) == 24, "HaloOverlayDiagnostics thread_id offset");
+static_assert(offsetof(HaloOverlayDiagnostics, shutdown_duration_us) == 168, "HaloOverlayDiagnostics shutdown offset");
 
 HaloBridge::~HaloBridge()
 {
@@ -385,6 +400,36 @@ bool HaloBridge::UpdateLyricsOverlay(uint64_t nowMonotonicNs) noexcept
 bool HaloBridge::IsLyricsOverlayVisible() const noexcept
 {
     return halo_bridge_is_lyrics_overlay_visible() != 0;
+}
+
+bool HaloBridge::SubmitAudioBeat(const audio::AudioRenderState& audioState) noexcept
+{
+    HaloAudioBeatSnapshot snap{};
+    snap.struct_size = sizeof(HaloAudioBeatSnapshot);
+    snap.phase = std::isfinite(audioState.phase) ? audioState.phase : 0.0f;
+    snap.bloom = std::isfinite(audioState.bloom) ? audioState.bloom : 0.0f;
+    snap.energy = std::isfinite(audioState.energy) ? audioState.energy : 0.0f;
+    snap.beat_pulse = std::isfinite(audioState.beatPulse) ? audioState.beatPulse : 0.0f;
+    snap.bpm = std::isfinite(audioState.bpm) ? audioState.bpm : 120.0f;
+    snap.is_playing = audioState.isPlaying ? 1u : 0u;
+    return halo_bridge_submit_audio_beat(&snap) == HALO_BRIDGE_OK;
+}
+
+bool HaloBridge::GetOverlayDiagnostics(HaloOverlayDiagnostics& outDiag) const noexcept
+{
+    outDiag = {};
+    outDiag.struct_size = sizeof(HaloOverlayDiagnostics);
+    return halo_bridge_get_overlay_diagnostics(&outDiag) == HALO_BRIDGE_OK;
+}
+
+bool HaloBridge::SetForcedLyricsFallback(bool forceFallback) noexcept
+{
+    return halo_bridge_set_forced_lyrics_fallback(forceFallback ? 1 : 0) == HALO_BRIDGE_OK;
+}
+
+bool HaloBridge::InjectOverlayFault(HaloOverlayFault faultKind) noexcept
+{
+    return halo_bridge_inject_overlay_fault(static_cast<int32_t>(faultKind)) == HALO_BRIDGE_OK;
 }
 
 HaloBridgeStatus HaloBridge::SubmitSyntheticLyrics(uint64_t trackGeneration,
