@@ -10,7 +10,7 @@ extern "C" {
 // Explicit ABI semantic version (Major.Minor).
 // Breaking layout/signature changes bump MAJOR; backwards-compatible additions bump MINOR.
 #define HALO_BRIDGE_ABI_VERSION_MAJOR 1u
-#define HALO_BRIDGE_ABI_VERSION_MINOR 1u
+#define HALO_BRIDGE_ABI_VERSION_MINOR 2u
 #define HALO_BRIDGE_ABI_VERSION ((HALO_BRIDGE_ABI_VERSION_MAJOR << 16) | HALO_BRIDGE_ABI_VERSION_MINOR)
 
 // Status codes returned across the C ABI (explicit int32_t representation).
@@ -89,6 +89,11 @@ typedef enum HaloClockConfidence {
     HALO_CLOCK_INTERPOLATED = 2,
     HALO_CLOCK_AUTHORITATIVE = 3
 } HaloClockConfidence;
+
+// Phase 2C Lyrics Rendering Style identifier.
+typedef enum HaloLyricsStyleKind {
+    HALO_LYRICS_STYLE_CLASSIC = 0
+} HaloLyricsStyleKind;
 
 // Format kind for synthetic/testing injection across FFI.
 typedef enum HaloLyricsFormatKind {
@@ -249,6 +254,18 @@ int32_t halo_bridge_submit_synthetic_lyrics(
     HaloUtf8Slice provider_id,
     HaloUtf8Slice payload
 );
+
+// Enable or disable the Rust native lyrics overlay surface (0 = hidden/paused rendering, 1 = active).
+int32_t halo_bridge_set_lyrics_enabled(uint8_t enabled);
+
+// Select the active Rust lyrics rendering style (HALO_LYRICS_STYLE_*).
+int32_t halo_bridge_set_lyrics_style(int32_t style_kind);
+
+// Update and render the native Rust lyrics overlay when enabled and synchronized state changed.
+int32_t halo_bridge_update_lyrics_overlay(uint64_t now_monotonic_ns);
+
+// Returns 1 if the native Rust lyrics overlay window is currently visible, 0 otherwise.
+uint8_t halo_bridge_is_lyrics_overlay_visible(void);
 
 #ifdef __cplusplus
 }
