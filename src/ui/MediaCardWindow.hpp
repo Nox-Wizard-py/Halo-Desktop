@@ -74,6 +74,7 @@ public:
         ID_TRAY_MATERIAL_LIQUID_GLASS = 2014,
         ID_TRAY_MATERIAL_GLASSMORPHISM = 2015,
         ID_TRAY_TOGGLE_PLASMA   = 2016,
+        ID_TRAY_TOGGLE_LYRICS   = 2017,
         ID_TRAY_STARTUP         = 2006,
         ID_TRAY_ABOUT           = 2007,
         ID_TRAY_QUIT            = 2008
@@ -82,6 +83,8 @@ public:
     void SetOnOpenLightingStudio(std::function<void()> callback) { m_onOpenLightingStudio = std::move(callback); }
     void SetOnTogglePlasma(std::function<void()> callback) { m_onTogglePlasma = std::move(callback); }
     void SetPlasmaVisibleChecker(std::function<bool()> callback) { m_plasmaVisibleChecker = std::move(callback); }
+    void SetOnToggleLyrics(std::function<void()> callback) { m_onToggleLyrics = std::move(callback); }
+    void SetLyricsVisibleChecker(std::function<bool()> callback) { m_lyricsVisibleChecker = std::move(callback); }
     void SetOnAODModeChanged(std::function<void(settings::AODMode)> callback) { m_onAODModeChanged = std::move(callback); }
     void SetAODMode(settings::AODMode mode) noexcept { m_aodMode = mode; }
     settings::AODMode GetAODMode() const noexcept { return m_aodMode; }
@@ -134,6 +137,8 @@ private:
     std::function<void()> m_onOpenLightingStudio;
     std::function<void()> m_onTogglePlasma;
     std::function<bool()> m_plasmaVisibleChecker;
+    std::function<void()> m_onToggleLyrics;
+    std::function<bool()> m_lyricsVisibleChecker;
     std::function<void()> m_onActivateInstance;
     UINT m_wmActivateInstance = 0;
     settings::AODMode m_aodMode = settings::AODMode::None;
