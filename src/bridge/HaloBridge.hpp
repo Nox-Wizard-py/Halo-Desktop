@@ -53,6 +53,7 @@ public:
     HaloBridge& operator=(const HaloBridge&) = delete;
 
     static uint32_t QueryAbiVersion() noexcept;
+    static uint64_t QueryMonotonicNowNs() noexcept;
 
     bool Initialize() noexcept;
     void Shutdown() noexcept;
@@ -76,6 +77,18 @@ public:
                           std::string& outTitle,
                           std::string& outArtist,
                           std::string& outAlbum) const noexcept;
+
+    bool GetLyricsState(HaloLyricsState& outState, uint64_t nowMonotonicNs = 0) const noexcept;
+    bool CopyLyricsDiagnosticsUtf8(std::string& outProvider,
+                                   std::string& outActiveLine,
+                                   std::string& outActiveWord,
+                                   uint64_t nowMonotonicNs = 0) const noexcept;
+    bool SetLyricsOffsetMs(int64_t offsetMs) noexcept;
+    bool SetOfflineMode(bool offline) noexcept;
+    HaloBridgeStatus SubmitSyntheticLyrics(uint64_t trackGeneration,
+                                           HaloLyricsFormatKind formatKind,
+                                           const std::string& providerId,
+                                           const std::string& payloadUtf8) noexcept;
 
     uint64_t GetNextSequencePreview() const noexcept
     {
