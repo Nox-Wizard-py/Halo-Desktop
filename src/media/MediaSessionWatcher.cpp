@@ -94,6 +94,43 @@ MediaTrackInfo MediaSessionWatcher::GetCurrentTrackInfo() const
     return m_currentTrack;
 }
 
+void MediaSessionWatcher::SetOnStateChanged(StateChangeCallback callback)
+{
+    std::lock_guard<std::mutex> lock(m_callbackMutex);
+    m_onStateChanged = std::move(callback);
+}
+
+PlaybackStateSnapshot MediaSessionWatcher::BuildPlaybackSnapshotLocked(bool hasSession) const
+{
+    PlaybackStateSnapshot snap;
+    snap.sourceApp = m_currentTrack.sourceApp;
+    snap.title = m_currentTrack.title;
+    snap.artist = m_currentTrack.artist;
+    snap.album = m_currentTrack.album;
+    snap.isPlaying = m_currentTrack.isPlaying;
+    snap.hasSession = hasSession;
+    snap.canSeek = m_currentTrack.canSeek;
+    snap.generation = m_currentTrack.generation;
+    snap.position100ns = m_currentTrack.position100ns;
+    snap.duration100ns = m_currentTrack.duration100ns;
+    snap.playbackRate = m_currentTrack.playbackRate;
+    snap.lastUpdatedTime = m_currentTrack.lastUpdatedTime;
+    return snap;
+}
+
+void MediaSessionWatcher::EmitStateChanged(const PlaybackStateSnapshot& snapshot, uint32_t eventFlags)
+{
+    StateChangeCallback cb;
+    {
+        std::lock_guard<std::mutex> lock(m_callbackMutex);
+        cb = m_onStateChanged;
+    }
+    if (cb)
+    {
+        cb(snapshot, eventFlags);
+    }
+}
+
 void MediaSessionWatcher::EnqueueCommand(CommandType type, double seekFraction)
 {
     {
@@ -133,6 +170,8 @@ void MediaSessionWatcher::NextTrack()
 
 void MediaSessionWatcher::SeekTo(double normalizedFraction)
 {
+    PlaybackStateSnapshot seekSnapshot;
+    bool hasSeekUpdate = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (m_currentTrack.duration100ns > 0)
@@ -143,7 +182,13 @@ void MediaSessionWatcher::SeekTo(double normalizedFraction)
                 m_currentTrack.duration100ns
             );
             m_currentTrack.lastUpdatedTime = std::chrono::steady_clock::now();
+            seekSnapshot = BuildPlaybackSnapshotLocked(!m_currentTrack.sourceApp.empty() || !m_currentTrack.title.empty());
+            hasSeekUpdate = true;
         }
+    }
+    if (hasSeekUpdate)
+    {
+        EmitStateChanged(seekSnapshot, PlaybackEventSeekDiscontinuity | PlaybackEventPositionUpdate);
     }
     EnqueueCommand(CommandType::Seek, normalizedFraction);
 }
@@ -522,11 +567,14 @@ void MediaSessionWatcher::WorkerThreadFunc()
                                 activeSession.TryChangePlaybackPositionAsync(target);
                                 lastAuthoritativePos100ns = target;
                                 lastTimelineSystemTimeRaw = 0; // Force acceptance of the next authoritative sample
+                                PlaybackStateSnapshot seekSnapshot;
                                 {
                                     std::lock_guard<std::mutex> lock(m_mutex);
                                     m_currentTrack.position100ns = target;
                                     m_currentTrack.lastUpdatedTime = std::chrono::steady_clock::now();
+                                    seekSnapshot = BuildPlaybackSnapshotLocked(true);
                                 }
+                                EmitStateChanged(seekSnapshot, PlaybackEventSeekDiscontinuity | PlaybackEventPositionUpdate);
                                 LogMedia("[GSMTC] Dispatched Seek command to: " + std::to_string(target / 10000000.0) + "s");
                             }
                         }
@@ -551,11 +599,14 @@ void MediaSessionWatcher::WorkerThreadFunc()
             {
                 uint64_t reqGen = ++m_currentGeneration;
                 LogMedia("[GSMTC][Gen " + std::to_string(reqGen) + "] No active media session. Resetting state.");
+                PlaybackStateSnapshot clearedSnapshot;
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
                     m_currentTrack = MediaTrackInfo{};
                     m_currentTrack.generation = reqGen;
+                    clearedSnapshot = BuildPlaybackSnapshotLocked(false);
                 }
+                EmitStateChanged(clearedSnapshot, PlaybackEventSessionCleared | PlaybackEventSessionChanged);
                 currentTrackIdentity.clear();
                 lastActiveApp.clear();
                 lastAuthoritativePos100ns = -1;
@@ -570,7 +621,8 @@ void MediaSessionWatcher::WorkerThreadFunc()
         try
         {
             std::wstring sourceApp = activeSession.SourceAppUserModelId().c_str();
-            if (sourceApp != lastActiveApp)
+            const bool sessionChanged = (sourceApp != lastActiveApp);
+            if (sessionChanged)
             {
                 LogMedia("[GSMTC] Active session changed to: " + ToUtf8(sourceApp));
                 lastActiveApp = sourceApp;
@@ -637,6 +689,7 @@ void MediaSessionWatcher::WorkerThreadFunc()
                 lastArtworkHash = 0; // Reset so any incoming artwork for the new track will be evaluated
 
                 // Immediately publish metadata with placeholder artwork
+                PlaybackStateSnapshot trackSnapshot;
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
                     m_currentTrack.sourceApp = sourceApp;
@@ -659,7 +712,14 @@ void MediaSessionWatcher::WorkerThreadFunc()
                     m_currentTrack.canNext = canNext;
                     m_currentTrack.canSeek = canSeek;
                     m_currentTrack.generation = reqGen;
+                    trackSnapshot = BuildPlaybackSnapshotLocked(true);
                 }
+                uint32_t newTrackFlags = PlaybackEventTrackChanged;
+                if (sessionChanged)
+                {
+                    newTrackFlags |= PlaybackEventSessionChanged;
+                }
+                EmitStateChanged(trackSnapshot, newTrackFlags);
                 LogMedia("[GSMTC][Gen " + std::to_string(reqGen) + "] Track changed: \"" +
                          ToUtf8(title) + "\" by " + ToUtf8(artist) + " (Placeholder active, awaiting artwork)");
             }
@@ -680,10 +740,16 @@ void MediaSessionWatcher::WorkerThreadFunc()
                 bool timeChanged = (authTimeRaw != 0 && authTimeRaw != lastTimelineSystemTimeRaw);
                 bool hasNewSample = (posChanged || timeChanged);
 
+                PlaybackStateSnapshot deltaSnapshot;
+                uint32_t deltaFlags = PlaybackEventNone;
+
                 if (playStateChanged)
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
                     m_currentTrack.isPlaying = isPlaying;
+                    m_currentTrack.playbackRate = playbackRate;
+                    m_currentTrack.canSeek = canSeek;
+                    if (authDur100ns > 0) m_currentTrack.duration100ns = authDur100ns;
                     if (!isPlaying)
                     {
                         // Pausing: freeze anchor at the current local interpolated position
@@ -699,6 +765,7 @@ void MediaSessionWatcher::WorkerThreadFunc()
                         if (posChanged && authPos100ns > 0)
                         {
                             m_currentTrack.position100ns = authPos100ns;
+                            deltaFlags |= PlaybackEventSeekDiscontinuity;
                         }
                         else
                         {
@@ -709,6 +776,8 @@ void MediaSessionWatcher::WorkerThreadFunc()
                         lastTimelineSystemTimeRaw = authTimeRaw;
                         LogMedia("[GSMTC] Playback RESUMED from " + std::to_string(m_currentTrack.position100ns / 10000000.0) + "s");
                     }
+                    deltaFlags |= PlaybackEventPlayStateChanged | PlaybackEventPositionUpdate;
+                    deltaSnapshot = BuildPlaybackSnapshotLocked(true);
                 }
                 else if (!isPlaying && hasNewSample && posChanged)
                 {
@@ -716,9 +785,13 @@ void MediaSessionWatcher::WorkerThreadFunc()
                     std::lock_guard<std::mutex> lock(m_mutex);
                     m_currentTrack.position100ns = authPos100ns;
                     if (authDur100ns > 0) m_currentTrack.duration100ns = authDur100ns;
+                    m_currentTrack.playbackRate = playbackRate;
+                    m_currentTrack.canSeek = canSeek;
                     m_currentTrack.lastUpdatedTime = std::chrono::steady_clock::now();
                     lastAuthoritativePos100ns = authPos100ns;
                     lastTimelineSystemTimeRaw = authTimeRaw;
+                    deltaFlags = PlaybackEventSeekDiscontinuity | PlaybackEventPositionUpdate;
+                    deltaSnapshot = BuildPlaybackSnapshotLocked(true);
                     LogMedia("[GSMTC Rebase] PAUSED_SEEK | Target: " + std::to_string(authPos100ns / 10000000.0) + "s");
                 }
                 else if (isPlaying && hasNewSample)
@@ -741,7 +814,12 @@ void MediaSessionWatcher::WorkerThreadFunc()
                         std::lock_guard<std::mutex> lock(m_mutex);
                         m_currentTrack.position100ns = authPos100ns;
                         if (authDur100ns > 0) m_currentTrack.duration100ns = authDur100ns;
+                        m_currentTrack.playbackRate = playbackRate;
+                        m_currentTrack.canSeek = canSeek;
                         m_currentTrack.lastUpdatedTime = std::chrono::steady_clock::now();
+                        deltaFlags = PlaybackEventPositionUpdate |
+                                     ((isForwardSeek || isBackwardSeek) ? PlaybackEventSeekDiscontinuity : 0u);
+                        deltaSnapshot = BuildPlaybackSnapshotLocked(true);
 
                         std::string reason = isForwardSeek ? "FORWARD_SEEK" : (isBackwardSeek ? "BACKWARD_SEEK" : "STREAM_SYNC");
                         LogMedia("[GSMTC Rebase] " + reason + " | Target: " + std::to_string(authPos100ns / 10000000.0) +
@@ -763,6 +841,11 @@ void MediaSessionWatcher::WorkerThreadFunc()
                     m_currentTrack.canSeek = canSeek;
                     m_currentTrack.playbackRate = playbackRate;
                     if (authDur100ns > 0) m_currentTrack.duration100ns = authDur100ns;
+                }
+
+                if (deltaFlags != PlaybackEventNone)
+                {
+                    EmitStateChanged(deltaSnapshot, deltaFlags);
                 }
             }
 
