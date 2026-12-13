@@ -98,6 +98,18 @@ public:
     bool GetOverlayDiagnostics(HaloOverlayDiagnostics& outDiag) const noexcept;
     bool SetForcedLyricsFallback(bool forceFallback) noexcept;
     bool InjectOverlayFault(HaloOverlayFault faultKind) noexcept;
+    HaloBridgeStatus SubmitTrackArtwork(uint64_t trackGeneration,
+                                        uint32_t sourceWidth,
+                                        uint32_t sourceHeight,
+                                        uint32_t decodedWidth,
+                                        uint32_t decodedHeight,
+                                        uint32_t pixelFormat,
+                                        const float (&hotRgba)[4],
+                                        const float (&deepRgba)[4],
+                                        const uint8_t* pixelsPtr,
+                                        size_t pixelsLen) noexcept;
+    bool GetSpectrumDiagnostics(HaloSpectrumDiagnostics& outDiag) const noexcept;
+    bool SetSpectrumDiagnosticSurface(bool enabled) noexcept;
     HaloBridgeStatus SubmitSyntheticLyrics(uint64_t trackGeneration,
                                            HaloLyricsFormatKind formatKind,
                                            const std::string& providerId,
