@@ -681,9 +681,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
             mediaCard.Render(timeSec);
         }
 
-        // Synchronize native Rust Classic V0.1 overlay when enabled (0 overhead when disabled or unchanged)
+        // Synchronize native Rust Classic V0.1 overlay & WASAPI beat snapshot only while lyrics are active
         if (lyricsActive)
         {
+            rustBridge.SubmitAudioBeat(audioState);
             rustBridge.UpdateLyricsOverlay();
             // Avoid tight CPU spinning when neither Edge Plasma (D3D VSync) nor Media Card is rendering
             if (!window.IsVisible() && !mediaCard.IsVisible())
