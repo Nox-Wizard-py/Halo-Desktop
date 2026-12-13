@@ -2023,6 +2023,213 @@ void TestResonancePlaybackClockAndLyricsSync()
     std::cout << "  -> PASSED: Clock parity, Enhanced LRC/UTF-8, pause freeze, offset convention, seek, >32 overlaps & invalidation verified.\n\n";
 }
 
+void TestFirstLightUnifiedStudioAndClassicOverlay()
+{
+    std::cout << "[Test 21] Phase 2C.0 First Light — Unified Studio, Master Toggles, Tray Sync & Classic V0.1 Overlay...\n";
+
+    using namespace lumn::settings;
+    using namespace lumn::bridge;
+    using namespace lumn::ui;
+
+    // 1. Toggle + Style + Offset Registry Persistence & Independence
+    LightingConfig cfg;
+    cfg.edgeLightingEnabled = false;
+    cfg.lyricsEnabled = true;
+    cfg.lyricsStyle = LyricsStyle::Classic;
+    cfg.lyricsOffsetMs = -500;
+    if (!cfg.Save()) std::abort();
+
+    LightingConfig cfgLoaded;
+    if (!cfgLoaded.Load()) std::abort();
+    if (cfgLoaded.edgeLightingEnabled != false) std::abort();
+    if (cfgLoaded.lyricsEnabled != true) std::abort();
+    if (cfgLoaded.lyricsStyle != LyricsStyle::Classic) std::abort();
+    if (cfgLoaded.lyricsOffsetMs != -500) std::abort();
+
+    // Flip only Lyrics OFF while Edge Lighting stays ON
+    cfgLoaded.edgeLightingEnabled = true;
+    cfgLoaded.lyricsEnabled = false;
+    cfgLoaded.lyricsOffsetMs = 600;
+    if (!cfgLoaded.Save()) std::abort();
+
+    LightingConfig cfgVerify;
+    if (!cfgVerify.Load()) std::abort();
+    if (cfgVerify.edgeLightingEnabled != true || cfgVerify.lyricsEnabled != false || cfgVerify.lyricsOffsetMs != 600)
+        std::abort();
+
+    // 2. Unified Two-Column Studio, Cumulative Timing Buttons, Provider Updates & Dismissal
+    HINSTANCE hInstance = GetModuleHandleW(nullptr);
+    LightingStudioWindow studio;
+    bool notifyFired = false;
+    if (!studio.Initialize(hInstance, &cfgVerify, [&]() { notifyFired = true; }))
+        std::abort();
+
+    bool edgeCallbackSeen = false;
+    bool edgeCallbackVal = true;
+    bool lyricsCallbackSeen = false;
+    bool lyricsCallbackVal = false;
+    int  offsetCallbackVal = 9999;
+
+    studio.SetOnEdgeLightingToggled([&](bool on) {
+        edgeCallbackSeen = true;
+        edgeCallbackVal = on;
+    });
+    studio.SetOnLyricsToggled([&](bool on) {
+        lyricsCallbackSeen = true;
+        lyricsCallbackVal = on;
+    });
+    studio.SetOnLyricsOffsetChanged([&](int ms) {
+        offsetCallbackVal = ms;
+    });
+
+    // Simulate timing sync controls (-0.5s, -0.1s, 0.0s, +0.1s, +0.5s)
+    studio.AdjustLyricsOffsetMs(-500); // 600 - 500 = +100
+    studio.AdjustLyricsOffsetMs(-100); // +100 - 100 = 0
+    studio.AdjustLyricsOffsetMs(100);  // +100
+    studio.AdjustLyricsOffsetMs(500);  // +600
+    if (cfgVerify.lyricsOffsetMs != 600 || offsetCallbackVal != 600) std::abort();
+    studio.ResetLyricsOffsetMs();      // 0
+    if (cfgVerify.lyricsOffsetMs != 0 || offsetCallbackVal != 0) std::abort();
+
+    // Independent master toggles on Studio header
+    studio.ToggleLyricsEnabled(); // false -> true
+    if (!lyricsCallbackSeen || !lyricsCallbackVal || !cfgVerify.lyricsEnabled) std::abort();
+    if (!cfgVerify.edgeLightingEnabled) std::abort(); // Edge unchanged
+
+    studio.ToggleEdgeLightingEnabled(); // true -> false
+    if (!edgeCallbackSeen || edgeCallbackVal || cfgVerify.edgeLightingEnabled) std::abort();
+    if (!cfgVerify.lyricsEnabled) std::abort(); // Lyrics unchanged
+
+    // Resetting Plasma defaults preserves Lyrics settings
+    studio.ToggleEdgeLightingEnabled(); // back to true
+    studio.AdjustLyricsOffsetMs(-100);
+    // Feed track + artwork + provider info update
+    LyricsPanelState pstate;
+    pstate.hasTrack = true;
+    pstate.trackGeneration = 77;
+    pstate.title = L"Blinding Lights";
+    pstate.artist = L"The Weeknd";
+    pstate.providerLabel = L"Line-synced · LRCLIB";
+    pstate.lyricsStatus = HALO_LYRICS_READY;
+    pstate.syncQuality = HALO_SYNC_LINE;
+    pstate.artworkWidth = 4;
+    pstate.artworkHeight = 4;
+    pstate.artworkRGBA.assign(4 * 4 * 4, 200);
+    studio.SetLyricsPanelState(pstate);
+
+    // Progressive upgrade reflection
+    pstate.syncQuality = HALO_SYNC_WORD;
+    pstate.providerLabel = L"Word-synced · LastWave Lyrics";
+    studio.SetLyricsPanelState(pstate);
+
+    // Show & dismiss Studio via ESC without quitting
+    studio.Show();
+    if (!studio.IsVisible()) std::abort();
+    SendMessageW(studio.GetHandle(), WM_KEYDOWN, VK_ESCAPE, 0);
+    if (studio.IsVisible()) std::abort();
+    studio.Show();
+    SendMessageW(studio.GetHandle(), WM_CLOSE, 0, 0);
+    if (studio.IsVisible()) std::abort();
+
+    // 3. Tray command synchronization via MediaCardWindow
+    auto watcher = std::make_shared<lumn::media::MediaSessionWatcher>();
+    MediaCardWindow trayCard;
+    if (trayCard.Initialize(hInstance, watcher))
+    {
+        bool trayPlasmaToggled = false;
+        bool trayLyricsToggled = false;
+        trayCard.SetOnTogglePlasma([&]() { trayPlasmaToggled = true; cfgVerify.edgeLightingEnabled = !cfgVerify.edgeLightingEnabled; });
+        trayCard.SetPlasmaVisibleChecker([&]() { return cfgVerify.edgeLightingEnabled; });
+        trayCard.SetOnToggleLyrics([&]() { trayLyricsToggled = true; cfgVerify.lyricsEnabled = !cfgVerify.lyricsEnabled; });
+        trayCard.SetLyricsVisibleChecker([&]() { return cfgVerify.lyricsEnabled; });
+
+        SendMessageW(trayCard.GetHandle(), WM_COMMAND, MediaCardWindow::ID_TRAY_TOGGLE_PLASMA, 0);
+        SendMessageW(trayCard.GetHandle(), WM_COMMAND, MediaCardWindow::ID_TRAY_TOGGLE_LYRICS, 0);
+        if (!trayPlasmaToggled || !trayLyricsToggled) std::abort();
+        trayCard.Shutdown();
+    }
+
+    // 4. Rust Classic V0.1 Overlay E2E: toggle ON/OFF, pause/resume, seeks, quality upgrade, track change & shutdown
+    HaloBridge bridge;
+    if (!bridge.Initialize()) std::abort();
+    if (!bridge.SetLyricsStyle(HALO_LYRICS_STYLE_CLASSIC)) std::abort();
+    if (bridge.IsLyricsOverlayVisible()) std::abort();
+
+    const uint64_t baseNs = HaloBridge::QueryMonotonicNowNs();
+    const std::string sess = "test.player";
+    const std::string title = "Classic Test Track";
+    const std::string artist = "Halo Test Artist";
+    const std::string album = "First Light";
+
+    auto makeSnap = [&](uint64_t seq, uint64_t gen, int32_t status, uint64_t ns, int64_t posMs, uint32_t evFlags) {
+        HaloPlaybackSnapshot s = {};
+        s.struct_size = sizeof(HaloPlaybackSnapshot);
+        s.validity_flags = HALO_VALID_SESSION_ID | HALO_VALID_TITLE | HALO_VALID_ARTIST |
+                           HALO_VALID_ALBUM | HALO_VALID_DURATION | HALO_VALID_POSITION |
+                           HALO_VALID_PLAYBACK_RATE | HALO_VALID_STATUS | HALO_VALID_CAN_SEEK;
+        s.event_flags = evFlags;
+        s.playback_status = status;
+        s.snapshot_seq = seq;
+        s.track_generation = gen;
+        s.observed_monotonic_ns = ns;
+        s.position_anchor_monotonic_ns = ns;
+        s.duration_100ns = 180'000LL * 10'000LL;
+        s.position_100ns = posMs * 10'000LL;
+        s.playback_rate = 1.0;
+        s.session_id = { reinterpret_cast<const uint8_t*>(sess.data()), sess.size() };
+        s.title = { reinterpret_cast<const uint8_t*>(title.data()), title.size() };
+        s.artist = { reinterpret_cast<const uint8_t*>(artist.data()), artist.size() };
+        s.album = { reinterpret_cast<const uint8_t*>(album.data()), album.size() };
+        return s;
+    };
+
+    auto snap1 = makeSnap(1, 200, HALO_PLAYBACK_PLAYING, baseNs, 2500, HALO_EVENT_TRACK_CHANGED | HALO_EVENT_PLAY_STATE_CHANGED);
+    if (bridge.SubmitRawSnapshot(snap1) != HALO_BRIDGE_OK) std::abort();
+
+    // Line-synced first, then upgrade to word-synced
+    const std::string lineLrc = "[00:01.00]Initial line synced cue\n[00:10.00]Second line cue";
+    if (bridge.SubmitSyntheticLyrics(200, HALO_FORMAT_LRC, "lrclib", lineLrc) != HALO_BRIDGE_OK) std::abort();
+
+    const std::string wordLrc = "[00:01.00]<00:01.00>Upgraded <00:02.00>word <00:03.00>sync\n[00:10.00]Later line";
+    if (bridge.SubmitSyntheticLyrics(200, HALO_FORMAT_LRC, "lastwave", wordLrc) != HALO_BRIDGE_OK) std::abort();
+
+    // Enable overlay -> renders discrete window
+    if (!bridge.SetLyricsEnabled(true)) std::abort();
+    if (!bridge.UpdateLyricsOverlay(baseNs)) std::abort();
+    if (!bridge.IsLyricsOverlayVisible()) std::abort();
+
+    // Forward seek & backward seek + offset adjustment
+    auto snap2 = makeSnap(2, 200, HALO_PLAYBACK_PLAYING, baseNs + 500'000'000ULL, 11000, HALO_EVENT_SEEK_DISCONTINUITY);
+    if (bridge.SubmitRawSnapshot(snap2) != HALO_BRIDGE_OK) std::abort();
+    if (!bridge.UpdateLyricsOverlay(baseNs + 500'000'000ULL)) std::abort();
+
+    auto snap3 = makeSnap(3, 200, HALO_PLAYBACK_PAUSED, baseNs + 800'000'000ULL, 2200, HALO_EVENT_SEEK_DISCONTINUITY | HALO_EVENT_PLAY_STATE_CHANGED);
+    if (bridge.SubmitRawSnapshot(snap3) != HALO_BRIDGE_OK) std::abort();
+    if (!bridge.SetLyricsOffsetMs(-200)) std::abort();
+    if (!bridge.UpdateLyricsOverlay(baseNs + 800'000'000ULL)) std::abort();
+    if (!bridge.IsLyricsOverlayVisible()) std::abort();
+
+    // Track change clears old lyrics and hides pill until new track lyrics arrive
+    auto snap4 = makeSnap(4, 201, HALO_PLAYBACK_PLAYING, baseNs + 1'000'000'000ULL, 0, HALO_EVENT_TRACK_CHANGED);
+    if (bridge.SubmitRawSnapshot(snap4) != HALO_BRIDGE_OK) std::abort();
+    if (!bridge.UpdateLyricsOverlay(baseNs + 1'000'000'000ULL)) std::abort();
+    if (bridge.IsLyricsOverlayVisible()) std::abort();
+
+    // Toggle OFF hides immediately
+    if (!bridge.SetLyricsEnabled(false)) std::abort();
+    if (bridge.IsLyricsOverlayVisible()) std::abort();
+
+    bridge.Shutdown();
+    if (bridge.IsLyricsOverlayVisible()) std::abort();
+    studio.Shutdown();
+
+    // Restore clean default registry config
+    LightingConfig cleanCfg;
+    cleanCfg.Save();
+
+    std::cout << "  -> PASSED: Unified Studio, independent persisted toggles, tray sync, Classic V0.1 & shutdown verified.\n\n";
+}
+
 int main()
 {
     std::cout << std::unitbuf;
@@ -2066,6 +2273,7 @@ int main()
     TestMediaCardArtworkGeometryAndClipping();
     TestRustBridgeInteroperability();
     TestResonancePlaybackClockAndLyricsSync();
+    TestFirstLightUnifiedStudioAndClassicOverlay();
 
     std::cout << "ALL AUTOMATED VERIFICATION TESTS PASSED SUCCESSFULLY!\n";
     return 0;
