@@ -100,6 +100,12 @@ void MediaSessionWatcher::SetOnStateChanged(StateChangeCallback callback)
     m_onStateChanged = std::move(callback);
 }
 
+void MediaSessionWatcher::SetOnArtworkReady(ArtworkReadyCallback callback)
+{
+    std::lock_guard<std::mutex> lock(m_callbackMutex);
+    m_onArtworkReady = std::move(callback);
+}
+
 PlaybackStateSnapshot MediaSessionWatcher::BuildPlaybackSnapshotLocked(bool hasSession) const
 {
     PlaybackStateSnapshot snap;
@@ -128,6 +134,25 @@ void MediaSessionWatcher::EmitStateChanged(const PlaybackStateSnapshot& snapshot
     if (cb)
     {
         cb(snapshot, eventFlags);
+    }
+}
+
+void MediaSessionWatcher::EmitArtworkReady(uint64_t trackGeneration,
+                                           uint32_t sourceWidth,
+                                           uint32_t sourceHeight,
+                                           uint32_t decodedWidth,
+                                           uint32_t decodedHeight,
+                                           const RimPalette& palette,
+                                           const std::vector<uint8_t>& pbgraPixels)
+{
+    ArtworkReadyCallback cb;
+    {
+        std::lock_guard<std::mutex> lock(m_callbackMutex);
+        cb = m_onArtworkReady;
+    }
+    if (cb)
+    {
+        cb(trackGeneration, sourceWidth, sourceHeight, decodedWidth, decodedHeight, palette, pbgraPixels);
     }
 }
 
@@ -281,11 +306,15 @@ void MediaSessionWatcher::WorkerThreadFunc()
         }
     };
 
-    // Helper lambda to decode thumbnail buffer into high-res (128x128) and palette buffer (48x48)
+    // Helper lambda to decode thumbnail buffer into MediaCard (256x256), palette (48x48),
+    // and optional original-resolution PBGRA (capped at 2048x2048) only when source >= 600px.
     auto decodeThumbnailDual = [&](const uint8_t* buffer, uint32_t bufferSize,
                                    RimPalette& outPalette,
                                    std::vector<uint8_t>& outCardArtwork,
-                                   uint32_t& outCardW, uint32_t& outCardH) -> bool
+                                   uint32_t& outCardW, uint32_t& outCardH,
+                                   uint32_t& outSrcW, uint32_t& outSrcH,
+                                   std::vector<uint8_t>& outHqArtworkPbgra,
+                                   uint32_t& outHqW, uint32_t& outHqH) -> bool
     {
         if (!buffer || bufferSize == 0 || !pWicFactory) return false;
 
@@ -301,6 +330,70 @@ void MediaSessionWatcher::WorkerThreadFunc()
             hr = pDecoder->GetFrame(0, &pFrame);
             if (SUCCEEDED(hr))
             {
+                UINT frameW = 0, frameH = 0;
+                if (SUCCEEDED(pFrame->GetSize(&frameW, &frameH)))
+                {
+                    outSrcW = static_cast<uint32_t>(frameW);
+                    outSrcH = static_cast<uint32_t>(frameH);
+                }
+
+                // 0. Extract HD cover (premultiplied BGRA, <= 2048px) ONLY when min(srcW, srcH) >= 600
+                if (outSrcW >= 600 && outSrcH >= 600)
+                {
+                    uint32_t targetW = outSrcW;
+                    uint32_t targetH = outSrcH;
+                    const uint32_t maxAxis = (std::max)(targetW, targetH);
+                    if (maxAxis > 2048u)
+                    {
+                        const double scale = 2048.0 / static_cast<double>(maxAxis);
+                        targetW = std::clamp<uint32_t>(static_cast<uint32_t>(targetW * scale + 0.5), 1u, 2048u);
+                        targetH = std::clamp<uint32_t>(static_cast<uint32_t>(targetH * scale + 0.5), 1u, 2048u);
+                    }
+                    IWICBitmapSource* hqSrc = pFrame;
+                    hqSrc->AddRef();
+                    if (targetW != outSrcW || targetH != outSrcH)
+                    {
+                        IWICBitmapScaler* pHqScaler = nullptr;
+                        if (SUCCEEDED(pWicFactory->CreateBitmapScaler(&pHqScaler)))
+                        {
+                            if (SUCCEEDED(pHqScaler->Initialize(pFrame, targetW, targetH, WICBitmapInterpolationModeFant)))
+                            {
+                                hqSrc->Release();
+                                hqSrc = pHqScaler;
+                                hqSrc->AddRef();
+                            }
+                            pHqScaler->Release();
+                        }
+                    }
+                    IWICFormatConverter* pHqConv = nullptr;
+                    if (SUCCEEDED(pWicFactory->CreateFormatConverter(&pHqConv)))
+                    {
+                        if (SUCCEEDED(pHqConv->Initialize(
+                                hqSrc,
+                                GUID_WICPixelFormat32bppPBGRA,
+                                WICBitmapDitherTypeNone,
+                                nullptr, 0.0, WICBitmapPaletteTypeCustom)))
+                        {
+                            const size_t hqBytes = static_cast<size_t>(targetW) * static_cast<size_t>(targetH) * 4u;
+                            if (hqBytes > 0 && hqBytes <= 2048u * 2048u * 4u)
+                            {
+                                outHqArtworkPbgra.resize(hqBytes);
+                                if (SUCCEEDED(pHqConv->CopyPixels(nullptr, targetW * 4u, static_cast<UINT>(hqBytes), outHqArtworkPbgra.data())))
+                                {
+                                    outHqW = targetW;
+                                    outHqH = targetH;
+                                }
+                                else
+                                {
+                                    outHqArtworkPbgra.clear();
+                                }
+                            }
+                        }
+                        pHqConv->Release();
+                    }
+                    hqSrc->Release();
+                }
+
                 // 1. Scale to 256x256 for Media Card high-res artwork display
                 IWICBitmapScaler* pCardScaler = nullptr;
                 hr = pWicFactory->CreateBitmapScaler(&pCardScaler);
@@ -902,6 +995,9 @@ void MediaSessionWatcher::WorkerThreadFunc()
                             RimPalette currentPalette;
                             std::vector<uint8_t> cardArtwork;
                             uint32_t cardW = 0, cardH = 0;
+                            uint32_t srcW = 0, srcH = 0;
+                            std::vector<uint8_t> hqArtworkPbgra;
+                            uint32_t hqW = 0, hqH = 0;
                             bool decoded = false;
 
                             std::wstring fullCacheKey = trackIdentity + L"|" + std::to_wstring(streamSize) + L"|" + std::to_wstring(streamHash);
@@ -912,19 +1008,21 @@ void MediaSessionWatcher::WorkerThreadFunc()
                                 cardArtwork = it->second.cardArtworkRGBA;
                                 cardW = it->second.width;
                                 cardH = it->second.height;
+                                srcW = cardW;
+                                srcH = cardH;
                                 decoded = true;
                                 LogMedia("[GSMTC] Cache hit for artwork (" + std::to_string(streamSize) + " bytes).");
                             }
                             else
                             {
-                                if (decodeThumbnailDual(buf.data(), streamSize, currentPalette, cardArtwork, cardW, cardH))
+                                if (decodeThumbnailDual(buf.data(), streamSize, currentPalette, cardArtwork, cardW, cardH, srcW, srcH, hqArtworkPbgra, hqW, hqH))
                                 {
                                     decoded = true;
                                     if (m_artworkCache.size() < 50)
                                     {
                                         m_artworkCache[fullCacheKey] = { currentPalette, cardArtwork, cardW, cardH };
                                     }
-                                    LogMedia("[GSMTC] Decoded new artwork (" + std::to_string(streamSize) + " bytes, hash " + std::to_string(streamHash) + ").");
+                                    LogMedia("[GSMTC] Decoded new artwork (" + std::to_string(streamSize) + " bytes, src=" + std::to_string(srcW) + "x" + std::to_string(srcH) + ", hash " + std::to_string(streamHash) + ").");
                                 }
                             }
 
@@ -950,6 +1048,7 @@ void MediaSessionWatcher::WorkerThreadFunc()
                                 if (artGen > 0)
                                 {
                                     lastArtworkHash = streamHash;
+                                    EmitArtworkReady(artGen, srcW, srcH, hqW, hqH, currentPalette, hqArtworkPbgra);
                                     LogMedia("[GSMTC][Gen " + std::to_string(artGen) + "] Artwork attached to: \"" + ToUtf8(title) + "\"");
                                 }
                                 else
