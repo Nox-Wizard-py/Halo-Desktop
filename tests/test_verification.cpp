@@ -1722,6 +1722,7 @@ void TestRustBridgeInteroperability()
     // 2. Repeated initialization and shutdown lifecycle
     lumn::bridge::HaloBridge bridge;
     if (!bridge.Initialize() || !bridge.IsInitialized()) std::abort();
+    if (!bridge.SetOfflineMode(true)) std::abort(); // Keep unit test offline and deterministic
     if (!bridge.Initialize()) std::abort(); // Idempotent init
     HaloBridgeDiagnostics diag{};
     if (!bridge.GetDiagnostics(diag) || diag.initialized != 1) std::abort();
@@ -1730,6 +1731,7 @@ void TestRustBridgeInteroperability()
     if (bridge.IsInitialized()) std::abort();
     bridge.Shutdown(); // Idempotent shutdown
     if (!bridge.Initialize() || !bridge.GetDiagnostics(diag)) std::abort();
+    if (!bridge.SetOfflineMode(true)) std::abort();
     if (diag.init_epoch <= epoch1) std::abort();
 
     // 3. Unicode / Multilingual UTF-8 snapshot transfer & diagnostic readout
@@ -1804,7 +1806,7 @@ void TestRustBridgeInteroperability()
 
     // 7. Concurrent access across C++ threads
     bridge.Shutdown();
-    if (!bridge.Initialize()) std::abort();
+    if (!bridge.Initialize() || !bridge.SetOfflineMode(true)) std::abort();
     std::atomic<bool> threadFailed{ false };
     std::vector<std::thread> workers;
     for (int t = 0; t < 4; ++t)
@@ -1883,6 +1885,144 @@ void TestRustBridgeInteroperability()
     std::cout << "  -> PASSED: C++20 <-> Rust ABI version, lifecycle, UTF-8, validation, concurrency & watcher bridge verified.\n\n";
 }
 
+void TestResonancePlaybackClockAndLyricsSync()
+{
+    std::cout << "[Test 20] Phase 2B Resonance: Clock Domain Parity, Playback Clock, Parsers & Word Sync...\n";
+
+    // 1. Verify C++ steady_clock and Rust Win32 QPC monotonic_now_ns share exact epoch (< 1ms diff)
+    auto cppBefore = std::chrono::steady_clock::now();
+    uint64_t rustNow = lumn::bridge::HaloBridge::QueryMonotonicNowNs();
+    auto cppAfter = std::chrono::steady_clock::now();
+    uint64_t cppMidNs = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(cppBefore.time_since_epoch()).count() / 2 +
+        std::chrono::duration_cast<std::chrono::nanoseconds>(cppAfter.time_since_epoch()).count() / 2
+    );
+    uint64_t domainDeltaNs = (rustNow > cppMidNs) ? (rustNow - cppMidNs) : (cppMidNs - rustNow);
+    double domainDeltaUs = static_cast<double>(domainDeltaNs) / 1000.0;
+    std::cout << "  -> Clock Domain Delta (C++ steady_clock vs Rust QPC): " << domainDeltaUs << " us\n";
+    if (domainDeltaNs > 5'000'000ULL) std::abort(); // Must be well under 5ms (typically < 10us)
+
+    lumn::bridge::HaloBridge bridge;
+    if (!bridge.Initialize() || !bridge.SetOfflineMode(true)) std::abort();
+
+    // 2. Submit deterministic base snapshot (Playing from 5.0s at t_ns = 1_000_000_000)
+    const uint64_t baseAnchorNs = 1'000'000'000ULL;
+    HaloPlaybackSnapshot snap{};
+    snap.struct_size = sizeof(HaloPlaybackSnapshot);
+    snap.validity_flags = HALO_VALID_SESSION_ID | HALO_VALID_TITLE | HALO_VALID_ARTIST |
+                          HALO_VALID_DURATION | HALO_VALID_POSITION | HALO_VALID_PLAYBACK_RATE | HALO_VALID_STATUS;
+    snap.event_flags = HALO_EVENT_SESSION_CHANGED | HALO_EVENT_TRACK_CHANGED;
+    snap.playback_status = HALO_PLAYBACK_PLAYING;
+    snap.snapshot_seq = 1;
+    snap.track_generation = 101;
+    snap.observed_monotonic_ns = baseAnchorNs;
+    snap.position_anchor_monotonic_ns = baseAnchorNs;
+    snap.duration_100ns = 180LL * 10'000'000LL;
+    snap.position_100ns = 5LL * 10'000'000LL;
+    snap.playback_rate = 1.0;
+
+    const std::string sess = "Spotify.exe";
+    const std::string title = "夜に駆ける";
+    const std::string artist = "YOASOBI";
+    snap.session_id = { reinterpret_cast<const uint8_t*>(sess.data()), sess.size() };
+    snap.title = { reinterpret_cast<const uint8_t*>(title.data()), title.size() };
+    snap.artist = { reinterpret_cast<const uint8_t*>(artist.data()), artist.size() };
+    if (bridge.SubmitRawSnapshot(snap) != HALO_BRIDGE_OK) std::abort();
+
+    // Inject Enhanced LRC with UTF-8 word timing; stale gen 100 must fail
+    const std::string enhancedLrc =
+        "[00:05.00]<00:05.00>夜に <00:06.00>駆ける<00:08.00>\n"
+        "[00:10.00]<00:10.00>Racing <00:11.00>into <00:12.00>night<00:14.00>\n";
+    if (bridge.SubmitSyntheticLyrics(100, HALO_FORMAT_LRC, "lrc_test", enhancedLrc) != HALO_BRIDGE_ERR_STALE_SNAPSHOT)
+        std::abort();
+    if (bridge.SubmitSyntheticLyrics(101, HALO_FORMAT_LRC, "lrc_test", enhancedLrc) != HALO_BRIDGE_OK)
+        std::abort();
+
+    // Query at +1.5s -> 6,500ms -> line 0, token 1 ("駆ける"), 25% progress
+    HaloLyricsState state{};
+    if (!bridge.GetLyricsState(state, baseAnchorNs + 1'500'000'000ULL)) std::abort();
+    if (state.lyrics_status != HALO_LYRICS_READY || state.sync_quality != HALO_SYNC_WORD ||
+        state.estimated_position_ms != 6500 || state.primary_line_index != 0 || state.active_token_index != 1)
+    {
+        std::abort();
+    }
+
+    std::string outProv, outLine, outWord;
+    if (!bridge.CopyLyricsDiagnosticsUtf8(outProv, outLine, outWord, baseAnchorNs + 1'500'000'000ULL))
+        std::abort();
+    if (outProv != "lrc_test" || outWord != "駆ける") std::abort();
+
+    // Pause freeze check: pause at 6.5s, query +10s later -> still 6.5s
+    snap.snapshot_seq = 2;
+    snap.event_flags = HALO_EVENT_PLAY_STATE_CHANGED | HALO_EVENT_POSITION_UPDATE;
+    snap.playback_status = HALO_PLAYBACK_PAUSED;
+    snap.observed_monotonic_ns = baseAnchorNs + 1'500'000'000ULL;
+    snap.position_anchor_monotonic_ns = baseAnchorNs + 1'500'000'000ULL;
+    snap.position_100ns = 6'500LL * 10'000LL;
+    if (bridge.SubmitRawSnapshot(snap) != HALO_BRIDGE_OK) std::abort();
+    if (!bridge.GetLyricsState(state, baseAnchorNs + 11'500'000'000ULL)) std::abort();
+    if (state.estimated_position_ms != 6500 || state.is_advancing != 0) std::abort();
+
+    // Offset sign convention (+500ms advances earlier from 9.5s -> 10.0s, activating line 1!)
+    snap.snapshot_seq = 3;
+    snap.event_flags = HALO_EVENT_SEEK_DISCONTINUITY | HALO_EVENT_PLAY_STATE_CHANGED;
+    snap.playback_status = HALO_PLAYBACK_PLAYING;
+    snap.observed_monotonic_ns = baseAnchorNs + 12'000'000'000ULL;
+    snap.position_anchor_monotonic_ns = baseAnchorNs + 12'000'000'000ULL;
+    snap.position_100ns = 9'500LL * 10'000LL;
+    if (bridge.SubmitRawSnapshot(snap) != HALO_BRIDGE_OK) std::abort();
+    if (!bridge.SetLyricsOffsetMs(500)) std::abort();
+    if (!bridge.GetLyricsState(state, baseAnchorNs + 12'000'000'000ULL)) std::abort();
+    if (state.estimated_position_ms != 9500 || state.effective_position_ms != 10000 || state.primary_line_index != 1)
+        std::abort();
+    bridge.SetLyricsOffsetMs(0);
+
+    // Synchronization query latency microbenchmark (10,000 ticks)
+    auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 10000; ++i)
+    {
+        uint64_t qNs = baseAnchorNs + 12'000'000'000ULL + static_cast<uint64_t>(i) * 1'000'000ULL;
+        if (!bridge.GetLyricsState(state, qNs)) std::abort();
+    }
+    auto t1 = std::chrono::steady_clock::now();
+    double elapsedMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    std::cout << "  -> Sync Query Benchmark: 10,000 frames in " << elapsedMs << " ms ("
+              << (elapsedMs * 1000.0 / 10000.0) << " us/query)\n";
+
+    // Track change must immediately invalidate old lyrics so old text never flashes on new track
+    snap.snapshot_seq = 4;
+    snap.track_generation = 102;
+    snap.event_flags = HALO_EVENT_TRACK_CHANGED;
+    const std::string title2 = "Next Track";
+    snap.title = { reinterpret_cast<const uint8_t*>(title2.data()), title2.size() };
+    snap.position_100ns = 0;
+    if (bridge.SubmitRawSnapshot(snap) != HALO_BRIDGE_OK) std::abort();
+    if (!bridge.GetLyricsState(state, snap.observed_monotonic_ns)) std::abort();
+    if (state.primary_line_index != -1 || state.line_count != 0) std::abort();
+
+    // Hardened >32-line sustained overlapping vocal verification across C++ <-> Rust FFI
+    std::string overlapTtml = "<tt xmlns=\"http://www.w3.org/ns/ttml\"><body><div>";
+    overlapTtml += "<p begin=\"1.0s\" end=\"60.0s\">Sustained Lead</p>";
+    for (int i = 0; i < 40; ++i)
+    {
+        overlapTtml += "<p begin=\"" + std::to_string(2 + i) + ".0s\" end=\"" + std::to_string(2 + i) + ".8s\">Adlib " + std::to_string(i) + "</p>";
+    }
+    overlapTtml += "</div></body></tt>";
+    if (bridge.SubmitSyntheticLyrics(102, HALO_FORMAT_TTML, "overlap_test", overlapTtml) != HALO_BRIDGE_OK)
+        std::abort();
+    snap.snapshot_seq = 5;
+    snap.event_flags = HALO_EVENT_POSITION_UPDATE;
+    snap.observed_monotonic_ns += 500'000'000ULL;
+    snap.position_anchor_monotonic_ns = snap.observed_monotonic_ns;
+    snap.position_100ns = 40'500LL * 10'000LL; // 40.5s -> 38+ lines past line 0!
+    if (bridge.SubmitRawSnapshot(snap) != HALO_BRIDGE_OK) std::abort();
+    if (!bridge.GetLyricsState(state, snap.observed_monotonic_ns)) std::abort();
+    if (state.primary_line_index != 0 || state.active_line_count != 2) std::abort();
+
+    bridge.Shutdown();
+    std::cout << "  -> PASSED: Clock parity, Enhanced LRC/UTF-8, pause freeze, offset convention, seek, >32 overlaps & invalidation verified.\n\n";
+}
+
 int main()
 {
     std::cout << std::unitbuf;
@@ -1925,6 +2065,7 @@ int main()
     TestPerceptualVisibilityPaletteExtractor();
     TestMediaCardArtworkGeometryAndClipping();
     TestRustBridgeInteroperability();
+    TestResonancePlaybackClockAndLyricsSync();
 
     std::cout << "ALL AUTOMATED VERIFICATION TESTS PASSED SUCCESSFULLY!\n";
     return 0;
