@@ -17,6 +17,7 @@ use halo_lyrics::clock::{
 };
 use halo_lyrics::matching::TrackQuery;
 use halo_lyrics::model::LyricsDocument;
+use halo_lyrics::overlay::{LyricsRenderStyle, NativeOverlayWindow, OverlaySourceState};
 use halo_lyrics::parser::{parse_lrc, parse_plain_text, parse_ttml};
 use halo_lyrics::provider::adapters::LastWaveProvider;
 use halo_lyrics::provider::orchestrator::{
@@ -29,7 +30,7 @@ use tokio::sync::watch;
 /// ABI major version (incremented on breaking layout or signature changes).
 pub const HALO_BRIDGE_ABI_VERSION_MAJOR: u32 = 1;
 /// ABI minor version (incremented on backwards-compatible additions).
-pub const HALO_BRIDGE_ABI_VERSION_MINOR: u32 = 1;
+pub const HALO_BRIDGE_ABI_VERSION_MINOR: u32 = 2;
 /// Packed ABI version: `(MAJOR << 16) | MINOR`.
 pub const HALO_BRIDGE_ABI_VERSION: u32 =
     (HALO_BRIDGE_ABI_VERSION_MAJOR << 16) | HALO_BRIDGE_ABI_VERSION_MINOR;
@@ -496,6 +497,7 @@ struct BridgeState {
     latest: StoredSnapshot,
     clock: PlaybackClock,
     sync_engine: SyncEngine,
+    overlay: NativeOverlayWindow,
     stats: Arc<OrchestratorStats>,
     worker: Option<WorkerHandle>,
 }
@@ -522,6 +524,7 @@ impl BridgeState {
             latest: StoredSnapshot::new(),
             clock: PlaybackClock::new(),
             sync_engine: SyncEngine::new(),
+            overlay: NativeOverlayWindow::new(),
             stats,
             worker: Some(worker),
         }
@@ -718,12 +721,14 @@ pub extern "C" fn halo_bridge_shutdown() -> i32 {
         match BRIDGE_STATE.lock() {
             Ok(mut guard) => {
                 if let Some(mut state) = guard.take() {
+                    state.overlay.shutdown();
                     worker = state.worker.take();
                 }
             }
             Err(poisoned) => {
                 let mut guard = poisoned.into_inner();
                 if let Some(mut state) = guard.take() {
+                    state.overlay.shutdown();
                     worker = state.worker.take();
                 }
                 BRIDGE_STATE.clear_poison();
@@ -1344,6 +1349,110 @@ pub unsafe extern "C" fn halo_bridge_submit_synthetic_lyrics(
     })
 }
 
+fn map_overlay_source_state(status: HaloLyricsStatus) -> OverlaySourceState {
+    match status {
+        HaloLyricsStatus::Idle => OverlaySourceState::Idle,
+        HaloLyricsStatus::Loading => OverlaySourceState::Loading,
+        HaloLyricsStatus::Ready => OverlaySourceState::Ready,
+        HaloLyricsStatus::Instrumental => OverlaySourceState::Instrumental,
+        HaloLyricsStatus::NotFound => OverlaySourceState::NotFound,
+        HaloLyricsStatus::OfflineMiss => OverlaySourceState::OfflineMiss,
+        HaloLyricsStatus::Cancelled => OverlaySourceState::Cancelled,
+        HaloLyricsStatus::Error => OverlaySourceState::Error,
+    }
+}
+
+/// Enables or disables the Rust native lyrics overlay (`0` = hidden immediately, `1` = active).
+#[unsafe(no_mangle)]
+pub extern "C" fn halo_bridge_set_lyrics_enabled(enabled: u8) -> i32 {
+    ffi_guard(|| {
+        let mut guard = match BRIDGE_STATE.lock() {
+            Ok(g) => g,
+            Err(_) => return HaloBridgeStatus::Poisoned,
+        };
+        let Some(state) = guard.as_mut() else {
+            return HaloBridgeStatus::NotInitialized;
+        };
+        state.overlay.set_enabled(enabled != 0);
+        HaloBridgeStatus::Ok
+    })
+}
+
+/// Selects the active lyrics overlay visual style (`HALO_LYRICS_STYLE_*`).
+#[unsafe(no_mangle)]
+pub extern "C" fn halo_bridge_set_lyrics_style(style_kind: i32) -> i32 {
+    ffi_guard(|| {
+        let Some(style) = LyricsRenderStyle::from_raw(style_kind) else {
+            return HaloBridgeStatus::InvalidArgument;
+        };
+        let mut guard = match BRIDGE_STATE.lock() {
+            Ok(g) => g,
+            Err(_) => return HaloBridgeStatus::Poisoned,
+        };
+        let Some(state) = guard.as_mut() else {
+            return HaloBridgeStatus::NotInitialized;
+        };
+        state.overlay.set_style(style);
+        HaloBridgeStatus::Ok
+    })
+}
+
+/// Evaluates synchronization state and renders/updates the native Rust lyrics overlay if needed.
+#[unsafe(no_mangle)]
+pub extern "C" fn halo_bridge_update_lyrics_overlay(now_monotonic_ns: u64) -> i32 {
+    ffi_guard(|| {
+        let mut guard = match BRIDGE_STATE.lock() {
+            Ok(g) => g,
+            Err(_) => return HaloBridgeStatus::Poisoned,
+        };
+        let Some(state) = guard.as_mut() else {
+            return HaloBridgeStatus::NotInitialized;
+        };
+
+        if !state.overlay.is_enabled() {
+            if state.overlay.is_visible() {
+                state.overlay.hide();
+            }
+            return HaloBridgeStatus::Ok;
+        }
+
+        let query_ns = if now_monotonic_ns == 0 {
+            monotonic_now_ns()
+        } else {
+            now_monotonic_ns
+        };
+        let est = state.clock.estimate_at(query_ns);
+        let active_gen = state.active_generation.load(Ordering::Acquire);
+        let source_state = map_overlay_source_state(state.lyrics_status);
+
+        let (doc, frame) = if state.document_generation == active_gen
+            && let Some(doc) = state.sync_engine.document().cloned()
+        {
+            let frame = state.sync_engine.query(est.estimated_position_ms);
+            (Some(doc), Some(frame))
+        } else {
+            (None, None)
+        };
+
+        state
+            .overlay
+            .update(active_gen, source_state, doc.as_ref(), frame.as_ref());
+        HaloBridgeStatus::Ok
+    })
+}
+
+/// Returns `1` if the native Rust lyrics overlay window is currently visible, `0` otherwise.
+#[unsafe(no_mangle)]
+pub extern "C" fn halo_bridge_is_lyrics_overlay_visible() -> u8 {
+    catch_unwind(AssertUnwindSafe(|| match BRIDGE_STATE.lock() {
+        Ok(guard) => guard
+            .as_ref()
+            .map_or(0, |s| u8::from(s.overlay.is_visible())),
+        Err(_) => 0,
+    }))
+    .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1759,5 +1868,59 @@ mod tests {
             "shutdown stalled under burst: {shut_ms} ms"
         );
         assert!(start.elapsed().as_secs_f64() < 2.0);
+    }
+
+    #[test]
+    fn ffi_classic_overlay_toggle_style_and_shutdown() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let _ = halo_bridge_shutdown();
+        assert_eq!(
+            halo_bridge_init(HALO_BRIDGE_ABI_VERSION),
+            HaloBridgeStatus::Ok as i32
+        );
+        assert_eq!(halo_bridge_is_lyrics_overlay_visible(), 0);
+        assert_eq!(
+            halo_bridge_set_lyrics_style(99),
+            HaloBridgeStatus::InvalidArgument as i32
+        );
+        assert_eq!(halo_bridge_set_lyrics_style(0), HaloBridgeStatus::Ok as i32);
+
+        let mut snap = base_snapshot(1);
+        snap.track_generation = 42;
+        snap.position_100ns = 20_000_000; // 2.0s
+        snap.playback_status = HaloPlaybackStatus::Paused as i32;
+        assert_eq!(submit_safe(&snap), HaloBridgeStatus::Ok as i32);
+
+        let lrc = "[00:01.00]<00:01.00>Hello <00:01.50>world\n[00:05.00]Next line";
+        let pid = make_slice("lrclib");
+        let pay = make_slice(lrc);
+        // SAFETY: Slices reference live local literals during synchronous FFI call.
+        let sr = unsafe { halo_bridge_submit_synthetic_lyrics(42, 2, pid, pay) };
+        assert_eq!(sr, HaloBridgeStatus::Ok as i32);
+
+        assert_eq!(
+            halo_bridge_update_lyrics_overlay(0),
+            HaloBridgeStatus::Ok as i32
+        );
+        assert_eq!(halo_bridge_is_lyrics_overlay_visible(), 0);
+
+        assert_eq!(
+            halo_bridge_set_lyrics_enabled(1),
+            HaloBridgeStatus::Ok as i32
+        );
+        assert_eq!(
+            halo_bridge_update_lyrics_overlay(0),
+            HaloBridgeStatus::Ok as i32
+        );
+        assert_eq!(halo_bridge_is_lyrics_overlay_visible(), 1);
+
+        assert_eq!(
+            halo_bridge_set_lyrics_enabled(0),
+            HaloBridgeStatus::Ok as i32
+        );
+        assert_eq!(halo_bridge_is_lyrics_overlay_visible(), 0);
+
+        assert_eq!(halo_bridge_shutdown(), HaloBridgeStatus::Ok as i32);
+        assert_eq!(halo_bridge_is_lyrics_overlay_visible(), 0);
     }
 }
