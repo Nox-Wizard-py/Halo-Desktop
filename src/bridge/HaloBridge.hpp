@@ -21,6 +21,11 @@ namespace lumn::media
 struct MediaTrackInfo;
 }
 
+namespace lumn::audio
+{
+struct AudioRenderState;
+}
+
 namespace lumn::bridge
 {
 
@@ -89,6 +94,10 @@ public:
     bool SetLyricsStyle(int32_t styleKind) noexcept;
     bool UpdateLyricsOverlay(uint64_t nowMonotonicNs = 0) noexcept;
     bool IsLyricsOverlayVisible() const noexcept;
+    bool SubmitAudioBeat(const audio::AudioRenderState& audioState) noexcept;
+    bool GetOverlayDiagnostics(HaloOverlayDiagnostics& outDiag) const noexcept;
+    bool SetForcedLyricsFallback(bool forceFallback) noexcept;
+    bool InjectOverlayFault(HaloOverlayFault faultKind) noexcept;
     HaloBridgeStatus SubmitSyntheticLyrics(uint64_t trackGeneration,
                                            HaloLyricsFormatKind formatKind,
                                            const std::string& providerId,
