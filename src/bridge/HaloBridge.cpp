@@ -1,0 +1,301 @@
+#include "HaloBridge.hpp"
+#include "../media/MediaSessionWatcher.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <exception>
+
+namespace lumn::bridge
+{
+
+// Compile-time layout invariants between C/C++ ABI header and Rust `#[repr(C)]` definitions.
+static_assert(sizeof(HaloUtf8Slice) == 16, "HaloUtf8Slice ABI size mismatch on 64-bit Windows");
+static_assert(sizeof(HaloPlaybackSnapshot) == 136, "HaloPlaybackSnapshot ABI size mismatch");
+static_assert(alignof(HaloPlaybackSnapshot) == 8, "HaloPlaybackSnapshot ABI alignment mismatch");
+static_assert(sizeof(HaloBridgeDiagnostics) == 136, "HaloBridgeDiagnostics ABI size mismatch");
+static_assert(alignof(HaloBridgeDiagnostics) == 8, "HaloBridgeDiagnostics ABI alignment mismatch");
+
+HaloBridge::~HaloBridge()
+{
+    if (m_ownsLifecycle)
+    {
+        Shutdown();
+    }
+}
+
+uint32_t HaloBridge::QueryAbiVersion() noexcept
+{
+    return halo_bridge_abi_version();
+}
+
+bool HaloBridge::Initialize() noexcept
+{
+    std::lock_guard<std::mutex> lock(m_submitMutex);
+
+    if (halo_bridge_abi_version() != HALO_BRIDGE_ABI_VERSION)
+    {
+        return false;
+    }
+
+    int32_t status = halo_bridge_init(HALO_BRIDGE_ABI_VERSION);
+    if (status != HALO_BRIDGE_OK)
+    {
+        return false;
+    }
+
+    // Reserve baseline capacity once to avoid steady-state reallocations during track updates.
+    try
+    {
+        if (m_sessionUtf8.capacity() < 64) m_sessionUtf8.reserve(64);
+        if (m_titleUtf8.capacity() < 128) m_titleUtf8.reserve(128);
+        if (m_artistUtf8.capacity() < 128) m_artistUtf8.reserve(128);
+        if (m_albumUtf8.capacity() < 128) m_albumUtf8.reserve(128);
+    }
+    catch (...)
+    {
+    }
+
+    m_ownsLifecycle = true;
+    return true;
+}
+
+void HaloBridge::Shutdown() noexcept
+{
+    std::lock_guard<std::mutex> lock(m_submitMutex);
+    halo_bridge_shutdown();
+    m_ownsLifecycle = false;
+    m_nextSeq.store(0, std::memory_order_relaxed);
+}
+
+bool HaloBridge::IsInitialized() const noexcept
+{
+    return halo_bridge_is_initialized() != 0;
+}
+
+uint64_t HaloBridge::ToMonotonicNs(std::chrono::steady_clock::time_point tp) noexcept
+{
+    auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(tp.time_since_epoch()).count();
+    return static_cast<uint64_t>(std::max<int64_t>(0, ns));
+}
+
+bool HaloBridge::WideToUtf8Reusable(const std::wstring& src, std::string& dst) noexcept
+{
+    dst.clear();
+    if (src.empty())
+    {
+        return true;
+    }
+
+    try
+    {
+        int required = WideCharToMultiByte(
+            CP_UTF8,
+            WC_ERR_INVALID_CHARS,
+            src.data(),
+            static_cast<int>(src.size()),
+            nullptr,
+            0,
+            nullptr,
+            nullptr
+        );
+        if (required <= 0)
+        {
+            return false;
+        }
+
+        dst.resize(static_cast<size_t>(required));
+        int written = WideCharToMultiByte(
+            CP_UTF8,
+            WC_ERR_INVALID_CHARS,
+            src.data(),
+            static_cast<int>(src.size()),
+            dst.data(),
+            required,
+            nullptr,
+            nullptr
+        );
+        if (written != required)
+        {
+            dst.clear();
+            return false;
+        }
+        return true;
+    }
+    catch (...)
+    {
+        dst.clear();
+        return false;
+    }
+}
+
+HaloBridgeStatus HaloBridge::SubmitSnapshot(const PlaybackSnapshotInput& input,
+                                            uint32_t eventFlags,
+                                            uint64_t explicitSeq) noexcept
+{
+    std::lock_guard<std::mutex> lock(m_submitMutex);
+
+    if (!WideToUtf8Reusable(input.sourceApp, m_sessionUtf8) ||
+        !WideToUtf8Reusable(input.title, m_titleUtf8) ||
+        !WideToUtf8Reusable(input.artist, m_artistUtf8) ||
+        !WideToUtf8Reusable(input.album, m_albumUtf8))
+    {
+        return HALO_BRIDGE_ERR_INVALID_UTF8;
+    }
+
+    auto makeSlice = [](const std::string& s) noexcept -> HaloUtf8Slice {
+        return HaloUtf8Slice{
+            s.empty() ? nullptr : reinterpret_cast<const uint8_t*>(s.data()),
+            s.size()
+        };
+    };
+
+    const bool sessionActive = input.hasSession || !m_sessionUtf8.empty() || !m_titleUtf8.empty();
+    const bool cleared = (eventFlags & HALO_EVENT_SESSION_CLEARED) != 0;
+
+    uint32_t validityFlags = HALO_VALID_STATUS;
+    if (!cleared)
+    {
+        if (!m_sessionUtf8.empty()) validityFlags |= HALO_VALID_SESSION_ID;
+        if (!m_titleUtf8.empty()) validityFlags |= HALO_VALID_TITLE;
+        if (!m_artistUtf8.empty()) validityFlags |= HALO_VALID_ARTIST;
+        if (!m_albumUtf8.empty()) validityFlags |= HALO_VALID_ALBUM;
+        if (input.duration100ns > 0) validityFlags |= HALO_VALID_DURATION;
+        if (sessionActive && input.position100ns >= 0) validityFlags |= HALO_VALID_POSITION;
+        if (sessionActive && input.playbackRate > 0.0 && std::isfinite(input.playbackRate))
+        {
+            validityFlags |= HALO_VALID_PLAYBACK_RATE;
+        }
+        if (input.canSeek) validityFlags |= HALO_VALID_CAN_SEEK;
+    }
+
+    int32_t statusValue = HALO_PLAYBACK_UNKNOWN;
+    if (cleared)
+    {
+        statusValue = HALO_PLAYBACK_CLOSED;
+    }
+    else if (sessionActive)
+    {
+        statusValue = input.isPlaying ? HALO_PLAYBACK_PLAYING : HALO_PLAYBACK_PAUSED;
+    }
+
+    uint64_t seq = explicitSeq;
+    if (seq == 0)
+    {
+        seq = m_nextSeq.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+    else
+    {
+        uint64_t prev = m_nextSeq.load(std::memory_order_relaxed);
+        while (seq > prev && !m_nextSeq.compare_exchange_weak(prev, seq, std::memory_order_relaxed))
+        {
+        }
+    }
+
+    HaloPlaybackSnapshot snap = {};
+    snap.struct_size = sizeof(HaloPlaybackSnapshot);
+    snap.validity_flags = validityFlags;
+    snap.event_flags = eventFlags;
+    snap.playback_status = statusValue;
+    snap.snapshot_seq = seq;
+    snap.track_generation = input.trackGeneration;
+    snap.observed_monotonic_ns = ToMonotonicNs(std::chrono::steady_clock::now());
+    snap.position_anchor_monotonic_ns = ToMonotonicNs(input.lastUpdatedTime);
+    snap.duration_100ns = (validityFlags & HALO_VALID_DURATION) ? input.duration100ns : 0;
+    snap.position_100ns = (validityFlags & HALO_VALID_POSITION) ? std::max<int64_t>(0, input.position100ns) : 0;
+    snap.playback_rate = (validityFlags & HALO_VALID_PLAYBACK_RATE) ? input.playbackRate : 1.0;
+    snap.session_id = makeSlice(m_sessionUtf8);
+    snap.title = makeSlice(m_titleUtf8);
+    snap.artist = makeSlice(m_artistUtf8);
+    snap.album = makeSlice(m_albumUtf8);
+
+    return static_cast<HaloBridgeStatus>(halo_bridge_submit_snapshot(&snap));
+}
+
+HaloBridgeStatus HaloBridge::SubmitTrackInfo(const media::MediaTrackInfo& track,
+                                             uint32_t eventFlags,
+                                             uint64_t explicitSeq) noexcept
+{
+    try
+    {
+        PlaybackSnapshotInput input;
+        input.sourceApp = track.sourceApp;
+        input.title = track.title;
+        input.artist = track.artist;
+        input.album = track.album;
+        input.isPlaying = track.isPlaying;
+        input.hasSession = !track.sourceApp.empty() || !track.title.empty();
+        input.canSeek = track.canSeek;
+        input.trackGeneration = track.generation;
+        input.position100ns = track.position100ns;
+        input.duration100ns = track.duration100ns;
+        input.playbackRate = track.playbackRate;
+        input.lastUpdatedTime = track.lastUpdatedTime;
+        return SubmitSnapshot(input, eventFlags, explicitSeq);
+    }
+    catch (...)
+    {
+        return HALO_BRIDGE_ERR_INVALID_ARGUMENT;
+    }
+}
+
+HaloBridgeStatus HaloBridge::SubmitRawSnapshot(const HaloPlaybackSnapshot& rawSnapshot) noexcept
+{
+    return static_cast<HaloBridgeStatus>(halo_bridge_submit_snapshot(&rawSnapshot));
+}
+
+bool HaloBridge::GetDiagnostics(HaloBridgeDiagnostics& outDiag) const noexcept
+{
+    outDiag = {};
+    outDiag.struct_size = sizeof(HaloBridgeDiagnostics);
+    return halo_bridge_get_diagnostics(&outDiag) == HALO_BRIDGE_OK;
+}
+
+bool HaloBridge::CopyMetadataUtf8(std::string& outSession,
+                                  std::string& outTitle,
+                                  std::string& outArtist,
+                                  std::string& outAlbum) const noexcept
+{
+    try
+    {
+        size_t sLen = 0, tLen = 0, aLen = 0, alLen = 0;
+        int32_t qStatus = halo_bridge_copy_metadata(
+            nullptr, 0, &sLen,
+            nullptr, 0, &tLen,
+            nullptr, 0, &aLen,
+            nullptr, 0, &alLen
+        );
+        if (qStatus != HALO_BRIDGE_OK)
+        {
+            return false;
+        }
+
+        outSession.resize(sLen);
+        outTitle.resize(tLen);
+        outArtist.resize(aLen);
+        outAlbum.resize(alLen);
+
+        int32_t cStatus = halo_bridge_copy_metadata(
+            outSession.empty() ? nullptr : reinterpret_cast<uint8_t*>(outSession.data()), outSession.size(), &sLen,
+            outTitle.empty() ? nullptr : reinterpret_cast<uint8_t*>(outTitle.data()), outTitle.size(), &tLen,
+            outArtist.empty() ? nullptr : reinterpret_cast<uint8_t*>(outArtist.data()), outArtist.size(), &aLen,
+            outAlbum.empty() ? nullptr : reinterpret_cast<uint8_t*>(outAlbum.data()), outAlbum.size(), &alLen
+        );
+        if (cStatus != HALO_BRIDGE_OK)
+        {
+            return false;
+        }
+
+        // Guard against size expansion between query and copy if a concurrent update happened.
+        outSession.resize(std::min(outSession.size(), sLen));
+        outTitle.resize(std::min(outTitle.size(), tLen));
+        outArtist.resize(std::min(outArtist.size(), aLen));
+        outAlbum.resize(std::min(outAlbum.size(), alLen));
+        return true;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+} // namespace lumn::bridge

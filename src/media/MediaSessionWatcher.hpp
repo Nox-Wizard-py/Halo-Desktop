@@ -17,6 +17,7 @@
 #include <unordered_map>
 #include <chrono>
 #include <algorithm>
+#include <functional>
 
 #include "ColorExtractor.hpp"
 
@@ -76,6 +77,35 @@ struct MediaTrackInfo
     }
 };
 
+enum PlaybackChangeEventFlags : uint32_t
+{
+    PlaybackEventNone              = 0u,
+    PlaybackEventSessionChanged    = (1u << 0),
+    PlaybackEventTrackChanged      = (1u << 1),
+    PlaybackEventPlayStateChanged  = (1u << 2),
+    PlaybackEventSeekDiscontinuity = (1u << 3),
+    PlaybackEventPositionUpdate    = (1u << 4),
+    PlaybackEventSessionCleared    = (1u << 5)
+};
+
+// Lightweight metadata & timing snapshot emitted by MediaSessionWatcher on state transitions
+// (excludes heavy artwork pixel buffers).
+struct PlaybackStateSnapshot
+{
+    std::wstring sourceApp;
+    std::wstring title;
+    std::wstring artist;
+    std::wstring album;
+    bool isPlaying = false;
+    bool hasSession = false;
+    bool canSeek = false;
+    uint64_t generation = 0;
+    int64_t position100ns = 0;
+    int64_t duration100ns = 0;
+    double playbackRate = 1.0;
+    std::chrono::steady_clock::time_point lastUpdatedTime = std::chrono::steady_clock::now();
+};
+
 // Global System Media Transport Controls (GSMTC) Session Watcher, Artwork Extractor & Command Dispatcher
 class MediaSessionWatcher
 {
@@ -91,6 +121,10 @@ public:
 
     // Thread-safe snapshot read (called by render and UI threads)
     MediaTrackInfo GetCurrentTrackInfo() const;
+
+    // Event-driven playback state change notification (used by C++ -> Rust bridge)
+    using StateChangeCallback = std::function<void(const PlaybackStateSnapshot&, uint32_t /*eventFlags*/)>;
+    void SetOnStateChanged(StateChangeCallback callback);
 
     // Playback control commands (dispatched safely to the active GSMTC session)
     void TogglePlayPause();
@@ -120,9 +154,14 @@ private:
     };
 
     void EnqueueCommand(CommandType type, double seekFraction = 0.0);
+    PlaybackStateSnapshot BuildPlaybackSnapshotLocked(bool hasSession) const;
+    void EmitStateChanged(const PlaybackStateSnapshot& snapshot, uint32_t eventFlags);
 
     mutable std::mutex m_mutex;
     MediaTrackInfo m_currentTrack;
+
+    std::mutex m_callbackMutex;
+    StateChangeCallback m_onStateChanged;
 
     std::mutex m_cmdMutex;
     std::vector<PendingCommand> m_pendingCommands;

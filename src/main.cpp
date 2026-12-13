@@ -25,6 +25,7 @@
 #include "settings/LightingSettings.hpp"
 #include "ui/LightingStudioWindow.hpp"
 #include "ui/AODWindow.hpp"
+#include "bridge/HaloBridge.hpp"
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pCmdLine*/, int /*nCmdShow*/)
 {
@@ -204,8 +205,43 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     bool wasapiStarted = wasapi.Start(clock);
     logFile << "[Halo] WASAPI audio capture started: " << wasapiStarted << std::endl;
 
+    // Initialize Phase 2A Rust Bridge Subsystem (Nexus)
+    lumn::bridge::HaloBridge rustBridge;
+    bool rustBridgeInitialized = rustBridge.Initialize();
+    logFile << "[Halo] Rust bridge initialized: " << rustBridgeInitialized
+            << " (ABI v" << (lumn::bridge::HaloBridge::QueryAbiVersion() >> 16)
+            << "." << (lumn::bridge::HaloBridge::QueryAbiVersion() & 0xFFFF) << ")" << std::endl;
+
     // Initialize Phase 3 GSMTC Media Session Watcher & Artwork Extractor
     auto mediaWatcher = std::make_shared<lumn::media::MediaSessionWatcher>();
+    if (rustBridgeInitialized)
+    {
+        mediaWatcher->SetOnStateChanged([&rustBridge](const lumn::media::PlaybackStateSnapshot& snap, uint32_t eventFlags) {
+            lumn::bridge::PlaybackSnapshotInput input;
+            input.sourceApp = snap.sourceApp;
+            input.title = snap.title;
+            input.artist = snap.artist;
+            input.album = snap.album;
+            input.isPlaying = snap.isPlaying;
+            input.hasSession = snap.hasSession;
+            input.canSeek = snap.canSeek;
+            input.trackGeneration = snap.generation;
+            input.position100ns = snap.position100ns;
+            input.duration100ns = snap.duration100ns;
+            input.playbackRate = snap.playbackRate;
+            input.lastUpdatedTime = snap.lastUpdatedTime;
+
+            uint32_t abiFlags = HALO_EVENT_NONE;
+            if (eventFlags & lumn::media::PlaybackEventSessionChanged)    abiFlags |= HALO_EVENT_SESSION_CHANGED;
+            if (eventFlags & lumn::media::PlaybackEventTrackChanged)      abiFlags |= HALO_EVENT_TRACK_CHANGED;
+            if (eventFlags & lumn::media::PlaybackEventPlayStateChanged)  abiFlags |= HALO_EVENT_PLAY_STATE_CHANGED;
+            if (eventFlags & lumn::media::PlaybackEventSeekDiscontinuity) abiFlags |= HALO_EVENT_SEEK_DISCONTINUITY;
+            if (eventFlags & lumn::media::PlaybackEventPositionUpdate)    abiFlags |= HALO_EVENT_POSITION_UPDATE;
+            if (eventFlags & lumn::media::PlaybackEventSessionCleared)    abiFlags |= HALO_EVENT_SESSION_CLEARED;
+
+            rustBridge.SubmitSnapshot(input, abiFlags);
+        });
+    }
     bool mediaStarted = mediaWatcher->Start();
     logFile << "[Halo] GSMTC media session watcher started: " << mediaStarted << std::endl;
 
@@ -477,6 +513,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     lightingStudio.Shutdown();
     mediaCard.Shutdown();
     mediaWatcher->Stop();
+    rustBridge.Shutdown();
     wasapi.Stop();
     renderer.Shutdown();
     window.Shutdown();
