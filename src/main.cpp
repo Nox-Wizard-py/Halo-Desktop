@@ -321,6 +321,28 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
 
             rustBridge.SubmitSnapshot(input, abiFlags);
         });
+        mediaWatcher->SetOnArtworkReady([&rustBridge](
+            uint64_t trackGen,
+            uint32_t srcW,
+            uint32_t srcH,
+            uint32_t decW,
+            uint32_t decH,
+            const lumn::media::RimPalette& pal,
+            const std::vector<uint8_t>& pbgraPixels
+        ) {
+            rustBridge.SubmitTrackArtwork(
+                trackGen,
+                srcW,
+                srcH,
+                decW,
+                decH,
+                0u,
+                pal.hot,
+                pal.deep,
+                pbgraPixels.empty() ? nullptr : pbgraPixels.data(),
+                pbgraPixels.size()
+            );
+        });
     }
     bool mediaStarted = mediaWatcher->Start();
     logFile << "[Halo] GSMTC media session watcher started: " << mediaStarted << std::endl;
