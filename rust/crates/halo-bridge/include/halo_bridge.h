@@ -10,7 +10,7 @@ extern "C" {
 // Explicit ABI semantic version (Major.Minor).
 // Breaking layout/signature changes bump MAJOR; backwards-compatible additions bump MINOR.
 #define HALO_BRIDGE_ABI_VERSION_MAJOR 1u
-#define HALO_BRIDGE_ABI_VERSION_MINOR 0u
+#define HALO_BRIDGE_ABI_VERSION_MINOR 1u
 #define HALO_BRIDGE_ABI_VERSION ((HALO_BRIDGE_ABI_VERSION_MAJOR << 16) | HALO_BRIDGE_ABI_VERSION_MINOR)
 
 // Status codes returned across the C ABI (explicit int32_t representation).
@@ -60,6 +60,44 @@ typedef enum HaloSnapshotEventFlags {
     HALO_EVENT_POSITION_UPDATE    = (1u << 4),
     HALO_EVENT_SESSION_CLEARED    = (1u << 5)
 } HaloSnapshotEventFlags;
+
+// Phase 2B Lyrics Engine status codes.
+typedef enum HaloLyricsStatus {
+    HALO_LYRICS_IDLE = 0,
+    HALO_LYRICS_LOADING = 1,
+    HALO_LYRICS_READY = 2,
+    HALO_LYRICS_INSTRUMENTAL = 3,
+    HALO_LYRICS_NOT_FOUND = 4,
+    HALO_LYRICS_OFFLINE_MISS = 5,
+    HALO_LYRICS_CANCELLED = 6,
+    HALO_LYRICS_ERROR = 7
+} HaloLyricsStatus;
+
+// Synchronization quality granularity.
+typedef enum HaloSyncQuality {
+    HALO_SYNC_NONE = 0,
+    HALO_SYNC_UNSYNCHRONIZED = 1,
+    HALO_SYNC_LINE = 2,
+    HALO_SYNC_WORD = 3,
+    HALO_SYNC_SYLLABLE = 4
+} HaloSyncQuality;
+
+// Playback clock confidence state.
+typedef enum HaloClockConfidence {
+    HALO_CLOCK_UNAVAILABLE = 0,
+    HALO_CLOCK_STALE = 1,
+    HALO_CLOCK_INTERPOLATED = 2,
+    HALO_CLOCK_AUTHORITATIVE = 3
+} HaloClockConfidence;
+
+// Format kind for synthetic/testing injection across FFI.
+typedef enum HaloLyricsFormatKind {
+    HALO_FORMAT_AUTO = 0,
+    HALO_FORMAT_PLAIN_TEXT = 1,
+    HALO_FORMAT_LRC = 2,
+    HALO_FORMAT_TTML = 3,
+    HALO_FORMAT_LASTWAVE_JSON = 4
+} HaloLyricsFormatKind;
 
 // Borrowed UTF-8 string slice passed from C++ to Rust.
 // Ownership: caller retains ownership; pointers are only read synchronously during the FFI call.
@@ -120,35 +158,96 @@ typedef struct HaloBridgeDiagnostics {
     double last_playback_rate;
 } HaloBridgeDiagnostics;
 
+// Fixed-size POD readout combining clock estimation, active lyrics synchronization,
+// and orchestration diagnostics (160 bytes, 8-byte aligned).
+typedef struct HaloLyricsState {
+    uint32_t struct_size;
+    int32_t lyrics_status;
+    int32_t sync_quality;
+    int32_t timing_provenance;
+    int32_t clock_confidence;
+    int32_t reconcile_mode;
+    uint8_t is_advancing;
+    uint8_t in_instrumental;
+    uint8_t cache_hit;
+    uint8_t offline_mode;
+    float match_confidence;
+    float primary_line_progress;
+    float active_token_progress;
+    int32_t primary_line_index;
+    int32_t previous_line_index;
+    int32_t next_line_index;
+    int32_t active_token_index;
+    uint32_t line_count;
+    uint32_t active_line_count;
+    uint64_t track_generation;
+    uint64_t estimated_position_ms;
+    uint64_t effective_position_ms;
+    uint64_t authoritative_position_ms;
+    uint64_t snapshot_age_ms;
+    int64_t clock_correction_ms;
+    int64_t global_offset_ms;
+    uint64_t requests_started;
+    uint64_t requests_cancelled;
+    uint64_t stale_results_discarded;
+    uint64_t cache_hits;
+    uint64_t cache_misses;
+} HaloLyricsState;
+
 // Query compiled Rust ABI version ((MAJOR << 16) | MINOR). Thread-safe, lock-free.
 uint32_t halo_bridge_abi_version(void);
 
-// Initialize or verify initialization of the Rust bridge subsystem.
+// Returns shared Windows QPC monotonic clock in nanoseconds.
+uint64_t halo_bridge_monotonic_now_ns(void);
+
+// Initialize or verify initialization of the Rust bridge + background lyrics engine.
 // Rejects incompatible ABI versions with HALO_BRIDGE_ERR_ABI_MISMATCH.
-// Idempotent across repeated calls with matching ABI; re-initializes cleanly after shutdown.
 int32_t halo_bridge_init(uint32_t expected_abi_version);
 
-// Shut down the Rust bridge subsystem and release all owned state.
-// Safe and idempotent to call multiple times or before init.
+// Shut down the Rust bridge subsystem, cancel in-flight lookups, join worker threads cleanly.
 int32_t halo_bridge_shutdown(void);
 
 // Returns 1 if initialized, 0 otherwise.
 uint8_t halo_bridge_is_initialized(void);
 
 // Submit a playback snapshot from authoritative C++ GSMTC state.
-// Copies all valid UTF-8 strings synchronously; never retains caller pointers.
+// Updates precision clock synchronously and triggers async lyrics retrieval on track change.
 int32_t halo_bridge_submit_snapshot(const HaloPlaybackSnapshot* snapshot);
 
 // Retrieve current bridge diagnostic counters and latest stored snapshot scalars.
 int32_t halo_bridge_get_diagnostics(HaloBridgeDiagnostics* out_diag);
 
 // Copy latest stored UTF-8 metadata into caller-owned buffers.
-// Any channel may pass NULL buffer / 0 capacity; out_*_len (if non-NULL) always receives full UTF-8 byte length.
 int32_t halo_bridge_copy_metadata(
     uint8_t* session_buf, size_t session_cap, size_t* out_session_len,
     uint8_t* title_buf,   size_t title_cap,   size_t* out_title_len,
     uint8_t* artist_buf,  size_t artist_cap,  size_t* out_artist_len,
     uint8_t* album_buf,   size_t album_cap,   size_t* out_album_len
+);
+
+// Evaluate playback clock & active lyric synchronization at `now_monotonic_ns` (0 = query QPC).
+int32_t halo_bridge_get_lyrics_state(uint64_t now_monotonic_ns, HaloLyricsState* out_state);
+
+// Copy current active provider ID, primary lyric line UTF-8, and active word/syllable UTF-8.
+int32_t halo_bridge_copy_lyrics_diagnostics(
+    uint64_t now_monotonic_ns,
+    uint8_t* provider_buf, size_t provider_cap, size_t* out_provider_len,
+    uint8_t* line_buf,     size_t line_cap,     size_t* out_line_len,
+    uint8_t* word_buf,     size_t word_cap,     size_t* out_word_len
+);
+
+// Configure global lyrics timing offset in milliseconds (+ms = lyrics appear earlier).
+int32_t halo_bridge_set_lyrics_offset_ms(int64_t offset_ms);
+
+// Toggle offline-only mode (1 = cache only, 0 = online providers enabled).
+int32_t halo_bridge_set_offline_mode(uint8_t offline);
+
+// Inject synthetic lyrics for a track generation (testing & headless verification harness).
+int32_t halo_bridge_submit_synthetic_lyrics(
+    uint64_t track_generation,
+    int32_t format_kind,
+    HaloUtf8Slice provider_id,
+    HaloUtf8Slice payload
 );
 
 #ifdef __cplusplus
