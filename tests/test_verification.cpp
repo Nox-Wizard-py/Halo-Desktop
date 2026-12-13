@@ -2152,7 +2152,33 @@ void TestFirstLightUnifiedStudioAndClassicOverlay()
     // 4. Rust Classic V0.1 Overlay E2E: toggle ON/OFF, pause/resume, seeks, quality upgrade, track change & shutdown
     HaloBridge bridge;
     if (!bridge.Initialize()) std::abort();
+    if (bridge.QueryAbiVersion() != HALO_BRIDGE_ABI_VERSION) std::abort();
     if (!bridge.SetLyricsStyle(HALO_LYRICS_STYLE_CLASSIC)) std::abort();
+    // Stage 0 reserved unimplemented styles 1..=6 and unknown IDs must reject cleanly
+    for (int reservedStyle = HALO_LYRICS_STYLE_CONSTELLATION; reservedStyle <= HALO_LYRICS_STYLE_NATIVE_NOTIFS; ++reservedStyle)
+    {
+        if (bridge.SetLyricsStyle(reservedStyle)) std::abort();
+    }
+    if (bridge.SetLyricsStyle(99)) std::abort();
+    if (bridge.IsLyricsOverlayVisible()) std::abort();
+
+    // Audio-reactivity C ABI boundary validation (null, struct_size, NaN/Inf, valid submission while hidden)
+    if (halo_bridge_submit_audio_beat(nullptr) != HALO_BRIDGE_ERR_NULL_POINTER) std::abort();
+    HaloAudioBeatSnapshot badSizeBeat{};
+    badSizeBeat.struct_size = 4;
+    if (halo_bridge_submit_audio_beat(&badSizeBeat) != HALO_BRIDGE_ERR_INVALID_ARGUMENT) std::abort();
+    HaloAudioBeatSnapshot nanBeat{};
+    nanBeat.struct_size = sizeof(HaloAudioBeatSnapshot);
+    nanBeat.energy = std::numeric_limits<float>::quiet_NaN();
+    if (halo_bridge_submit_audio_beat(&nanBeat) != HALO_BRIDGE_ERR_INVALID_ARGUMENT) std::abort();
+    lumn::audio::AudioRenderState sampleAudio{};
+    sampleAudio.phase = 8.25f;
+    sampleAudio.bloom = 0.45f;
+    sampleAudio.energy = 0.55f;
+    sampleAudio.beatPulse = 0.85f;
+    sampleAudio.bpm = 124.0f;
+    sampleAudio.isPlaying = true;
+    if (!bridge.SubmitAudioBeat(sampleAudio)) std::abort();
     if (bridge.IsLyricsOverlayVisible()) std::abort();
 
     const uint64_t baseNs = HaloBridge::QueryMonotonicNowNs();
@@ -2190,34 +2216,65 @@ void TestFirstLightUnifiedStudioAndClassicOverlay()
     const std::string lineLrc = "[00:01.00]Initial line synced cue\n[00:10.00]Second line cue";
     if (bridge.SubmitSyntheticLyrics(200, HALO_FORMAT_LRC, "lrclib", lineLrc) != HALO_BRIDGE_OK) std::abort();
 
-    const std::string wordLrc = "[00:01.00]<00:01.00>Upgraded <00:02.00>word <00:03.00>sync\n[00:10.00]Later line";
+    const std::string wordLrc = "[00:01.00]<00:01.00>Upgraded <00:02.00>👍🏽 <00:03.00>👨‍👩‍👧‍👦\n[00:10.00]Later line";
     if (bridge.SubmitSyntheticLyrics(200, HALO_FORMAT_LRC, "lastwave", wordLrc) != HALO_BRIDGE_OK) std::abort();
 
-    // Enable overlay -> renders discrete window
+    auto waitOverlayVisible = [&](bool expected, uint32_t maxMs = 800) -> bool {
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(maxMs);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if (bridge.IsLyricsOverlayVisible() == expected) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return bridge.IsLyricsOverlayVisible() == expected;
+    };
+
+    // Enable overlay -> dedicated Rust GPU/DirectComposition thread renders Classic layout
     if (!bridge.SetLyricsEnabled(true)) std::abort();
-    if (!bridge.UpdateLyricsOverlay(baseNs)) std::abort();
-    if (!bridge.IsLyricsOverlayVisible()) std::abort();
+    if (!waitOverlayVisible(true)) std::abort();
 
     // Forward seek & backward seek + offset adjustment
     auto snap2 = makeSnap(2, 200, HALO_PLAYBACK_PLAYING, baseNs + 500'000'000ULL, 11000, HALO_EVENT_SEEK_DISCONTINUITY);
     if (bridge.SubmitRawSnapshot(snap2) != HALO_BRIDGE_OK) std::abort();
-    if (!bridge.UpdateLyricsOverlay(baseNs + 500'000'000ULL)) std::abort();
 
     auto snap3 = makeSnap(3, 200, HALO_PLAYBACK_PAUSED, baseNs + 800'000'000ULL, 2200, HALO_EVENT_SEEK_DISCONTINUITY | HALO_EVENT_PLAY_STATE_CHANGED);
     if (bridge.SubmitRawSnapshot(snap3) != HALO_BRIDGE_OK) std::abort();
     if (!bridge.SetLyricsOffsetMs(-200)) std::abort();
-    if (!bridge.UpdateLyricsOverlay(baseNs + 800'000'000ULL)) std::abort();
-    if (!bridge.IsLyricsOverlayVisible()) std::abort();
+    if (!waitOverlayVisible(true)) std::abort();
+
+    // Audio beat microbenchmark while visible (same active generation)
+    auto beatBenchT0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 10000; ++i)
+    {
+        sampleAudio.phase += 0.01f;
+        if (!bridge.SubmitAudioBeat(sampleAudio)) std::abort();
+    }
+    auto beatBenchUs = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - beatBenchT0).count();
+    std::cout << "  -> Audio Beat ABI Benchmark: 10,000 submissions in " << (beatBenchUs / 1000.0)
+              << " ms (" << (beatBenchUs / 10000.0) << " us/snapshot)\n";
+
+    // 50+ repeated lyrics toggle cycles (deterministic coalescing & no deadlock)
+    if (bridge.SubmitRawSnapshot(makeSnap(5, 202, HALO_PLAYBACK_PLAYING, baseNs + 1'100'000'000ULL, 2500, HALO_EVENT_TRACK_CHANGED)) != HALO_BRIDGE_OK) std::abort();
+    if (bridge.SubmitSyntheticLyrics(202, HALO_FORMAT_LRC, "lastwave", wordLrc) != HALO_BRIDGE_OK) std::abort();
+    for (int cycle = 0; cycle < 50; ++cycle)
+    {
+        if (!bridge.SetLyricsEnabled(true)) std::abort();
+        if ((cycle % 10) == 0 && !waitOverlayVisible(true)) std::abort();
+        if (!bridge.SetLyricsEnabled(false)) std::abort();
+        if ((cycle % 10) == 0 && !waitOverlayVisible(false)) std::abort();
+    }
+    if (!bridge.SetLyricsEnabled(true)) std::abort();
+    if (!waitOverlayVisible(true)) std::abort();
 
     // Track change clears old lyrics and hides pill until new track lyrics arrive
-    auto snap4 = makeSnap(4, 201, HALO_PLAYBACK_PLAYING, baseNs + 1'000'000'000ULL, 0, HALO_EVENT_TRACK_CHANGED);
+    auto snap4 = makeSnap(6, 203, HALO_PLAYBACK_PLAYING, baseNs + 1'200'000'000ULL, 0, HALO_EVENT_TRACK_CHANGED);
     if (bridge.SubmitRawSnapshot(snap4) != HALO_BRIDGE_OK) std::abort();
-    if (!bridge.UpdateLyricsOverlay(baseNs + 1'000'000'000ULL)) std::abort();
-    if (bridge.IsLyricsOverlayVisible()) std::abort();
+    if (!waitOverlayVisible(false)) std::abort();
 
-    // Toggle OFF hides immediately
+    // Toggle OFF hides cleanly
     if (!bridge.SetLyricsEnabled(false)) std::abort();
-    if (bridge.IsLyricsOverlayVisible()) std::abort();
+    if (!waitOverlayVisible(false)) std::abort();
 
     bridge.Shutdown();
     if (bridge.IsLyricsOverlayVisible()) std::abort();
@@ -2228,6 +2285,126 @@ void TestFirstLightUnifiedStudioAndClassicOverlay()
     cleanCfg.Save();
 
     std::cout << "  -> PASSED: Unified Studio, independent persisted toggles, tray sync, Classic V0.1 & shutdown verified.\n\n";
+}
+
+void TestStage1IgnitionOverlayArchitecture()
+{
+    std::cout << "[Test 22] Running Stage 1 Ignition: Dedicated Thread, DComp GPU, Fault Recovery & Classic Fallback...\n";
+
+    using lumn::bridge::HaloBridge;
+    HaloBridge bridge;
+    if (!bridge.Initialize()) std::abort();
+
+    const uint64_t mainTid = static_cast<uint64_t>(GetCurrentThreadId());
+    HaloOverlayDiagnostics d0{};
+    if (!bridge.GetOverlayDiagnostics(d0)) std::abort();
+    if (d0.overlay_thread_id == 0 || d0.overlay_thread_id == mainTid) std::abort();
+    if (d0.is_visible != 0) std::abort();
+
+    // Hidden audio burst must be suppressed without waking overlay thread.
+    lumn::audio::AudioRenderState audio{};
+    audio.beatPulse = 0.7f;
+    audio.bpm = 122.0f;
+    audio.isPlaying = true;
+    for (int i = 0; i < 20; ++i)
+    {
+        audio.phase += 0.1f;
+        if (!bridge.SubmitAudioBeat(audio)) std::abort();
+    }
+    if (!bridge.GetOverlayDiagnostics(d0)) std::abort();
+    if (d0.hidden_audio_suppressed < 20 || d0.hidden_wakeups != 0) std::abort();
+
+    // Push synchronized lyrics + enable overlay
+    const uint64_t t0Ns = HaloBridge::QueryMonotonicNowNs();
+    const std::string sess = "ignition.test";
+    const std::string title = "Stage 1 GPU Classic";
+    const std::string artist = "Halo Desktop";
+    const std::string album = "Ignition";
+
+    HaloPlaybackSnapshot snap{};
+    snap.struct_size = sizeof(HaloPlaybackSnapshot);
+    snap.validity_flags = HALO_VALID_SESSION_ID | HALO_VALID_TITLE | HALO_VALID_ARTIST |
+                          HALO_VALID_ALBUM | HALO_VALID_DURATION | HALO_VALID_POSITION |
+                          HALO_VALID_PLAYBACK_RATE | HALO_VALID_STATUS;
+    snap.event_flags = HALO_EVENT_TRACK_CHANGED | HALO_EVENT_PLAY_STATE_CHANGED;
+    snap.playback_status = HALO_PLAYBACK_PLAYING;
+    snap.snapshot_seq = 1;
+    snap.track_generation = 777;
+    snap.observed_monotonic_ns = t0Ns;
+    snap.position_anchor_monotonic_ns = t0Ns;
+    snap.duration_100ns = 180'000LL * 10'000LL;
+    snap.position_100ns = 1'500LL * 10'000LL;
+    snap.playback_rate = 1.0;
+    snap.session_id = { reinterpret_cast<const uint8_t*>(sess.data()), sess.size() };
+    snap.title = { reinterpret_cast<const uint8_t*>(title.data()), title.size() };
+    snap.artist = { reinterpret_cast<const uint8_t*>(artist.data()), artist.size() };
+    snap.album = { reinterpret_cast<const uint8_t*>(album.data()), album.size() };
+    if (bridge.SubmitRawSnapshot(snap) != HALO_BRIDGE_OK) std::abort();
+
+    const std::string lrc = "[00:01.00]<00:01.00>Ignition <00:02.00>GPU ✨\n[00:06.00]Second line";
+    if (bridge.SubmitSyntheticLyrics(777, HALO_FORMAT_LRC, "lastwave", lrc) != HALO_BRIDGE_OK) std::abort();
+    if (!bridge.SetLyricsEnabled(true)) std::abort();
+
+    HaloOverlayDiagnostics d1{};
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        if (!bridge.GetOverlayDiagnostics(d1)) std::abort();
+        if (d1.present_count >= 1 && d1.is_visible == 1) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    if (d1.is_visible != 1 || d1.hwnd_owner_thread_id != d1.overlay_thread_id) std::abort();
+    if (d1.is_click_through_verified != 1 || d1.is_capture_allowed != 1) std::abort();
+    if (d1.active_backend != HALO_OVERLAY_BACKEND_GPU_HARDWARE_DCOMP &&
+        d1.active_backend != HALO_OVERLAY_BACKEND_GPU_WARP_DCOMP) std::abort();
+
+    // Fault injection: ForceDeviceRemovedOnce recovers cleanly
+    if (!bridge.InjectOverlayFault(HALO_OVERLAY_FAULT_DEVICE_REMOVED_ONCE)) std::abort();
+    deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        if (!bridge.GetOverlayDiagnostics(d1)) std::abort();
+        if (d1.device_recovery_attempts >= 1 && d1.is_visible == 1) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    if (d1.device_recovery_attempts < 1 || d1.is_visible != 1) std::abort();
+
+    // Force Classic V0.1 fallback and then restore GPU path
+    if (!bridge.SetForcedLyricsFallback(true)) std::abort();
+    deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        if (!bridge.GetOverlayDiagnostics(d1)) std::abort();
+        if (d1.active_backend == HALO_OVERLAY_BACKEND_CLASSIC_FALLBACK && d1.is_visible == 1) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    if (d1.active_backend != HALO_OVERLAY_BACKEND_CLASSIC_FALLBACK) std::abort();
+
+    if (!bridge.SetForcedLyricsFallback(false)) std::abort();
+    deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        if (!bridge.GetOverlayDiagnostics(d1)) std::abort();
+        if ((d1.active_backend == HALO_OVERLAY_BACKEND_GPU_HARDWARE_DCOMP ||
+             d1.active_backend == HALO_OVERLAY_BACKEND_GPU_WARP_DCOMP) && d1.is_visible == 1) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    if (d1.active_backend != HALO_OVERLAY_BACKEND_GPU_HARDWARE_DCOMP &&
+        d1.active_backend != HALO_OVERLAY_BACKEND_GPU_WARP_DCOMP) std::abort();
+
+    std::cout << "  -> Stage 1 Overlay Metrics: backend=" << d1.active_backend
+              << ", frames=" << d1.frame_count << ", presents=" << d1.present_count
+              << ", cpuRenderUs=" << d1.last_cpu_render_us << ", presentWaitUs=" << d1.last_present_wait_us
+              << ", recoveries=" << d1.device_recovery_attempts
+              << ", cacheBytes=" << d1.gpu_cache_bytes
+              << ", swapchainBytes=" << d1.swapchain_estimated_bytes << "\n";
+
+    auto shutT0 = std::chrono::steady_clock::now();
+    bridge.Shutdown();
+    auto shutUs = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - shutT0).count();
+    std::cout << "  -> Clean overlay thread + COM shutdown completed in " << shutUs << " us.\n";
+    std::cout << "  -> PASSED: Dedicated Rust GPU thread, DComp presentation, fault recovery & Classic fallback verified.\n\n";
 }
 
 int main()
@@ -2274,6 +2451,7 @@ int main()
     TestRustBridgeInteroperability();
     TestResonancePlaybackClockAndLyricsSync();
     TestFirstLightUnifiedStudioAndClassicOverlay();
+    TestStage1IgnitionOverlayArchitecture();
 
     std::cout << "ALL AUTOMATED VERIFICATION TESTS PASSED SUCCESSFULLY!\n";
     return 0;
