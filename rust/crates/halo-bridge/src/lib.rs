@@ -15,9 +15,13 @@ use halo_lyrics::cache::LyricsCache;
 use halo_lyrics::clock::{
     ClockConfidence, ClockPlaybackStatus, PlaybackClock, PlaybackObservation, monotonic_now_ns,
 };
+use halo_lyrics::coordinator::{OverlayCoordinator, OverlayMailbox, SyncEvalResult, SyncQueryFn};
 use halo_lyrics::matching::TrackQuery;
 use halo_lyrics::model::LyricsDocument;
-use halo_lyrics::overlay::{LyricsRenderStyle, NativeOverlayWindow, OverlaySourceState};
+use halo_lyrics::overlay::{
+    AudioBeatSnapshot as OverlayAudioBeatSnapshot, GpuFaultInjection, LyricsRenderStyle,
+    OverlayDiagnosticsSnapshot, OverlaySourceState,
+};
 use halo_lyrics::parser::{parse_lrc, parse_plain_text, parse_ttml};
 use halo_lyrics::provider::adapters::LastWaveProvider;
 use halo_lyrics::provider::orchestrator::{
@@ -30,7 +34,7 @@ use tokio::sync::watch;
 /// ABI major version (incremented on breaking layout or signature changes).
 pub const HALO_BRIDGE_ABI_VERSION_MAJOR: u32 = 1;
 /// ABI minor version (incremented on backwards-compatible additions).
-pub const HALO_BRIDGE_ABI_VERSION_MINOR: u32 = 2;
+pub const HALO_BRIDGE_ABI_VERSION_MINOR: u32 = 4;
 /// Packed ABI version: `(MAJOR << 16) | MINOR`.
 pub const HALO_BRIDGE_ABI_VERSION: u32 =
     (HALO_BRIDGE_ABI_VERSION_MAJOR << 16) | HALO_BRIDGE_ABI_VERSION_MINOR;
@@ -258,6 +262,148 @@ pub struct HaloLyricsState {
     pub stale_results_discarded: u64,
     pub cache_hits: u64,
     pub cache_misses: u64,
+}
+
+/// C ABI audio-reactivity snapshot mirroring `lumn::audio::AudioRenderState` (32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct HaloAudioBeatSnapshot {
+    pub struct_size: u32,
+    pub phase: f32,
+    pub bloom: f32,
+    pub energy: f32,
+    pub beat_pulse: f32,
+    pub bpm: f32,
+    pub is_playing: u8,
+    pub reserved: [u8; 7],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AudioBeatState {
+    phase: f32,
+    bloom: f32,
+    energy: f32,
+    beat_pulse: f32,
+    bpm: f32,
+    is_playing: bool,
+}
+
+impl Default for AudioBeatState {
+    fn default() -> Self {
+        Self {
+            phase: 0.0,
+            bloom: 0.0,
+            energy: 0.0,
+            beat_pulse: 0.0,
+            bpm: 120.0,
+            is_playing: false,
+        }
+    }
+}
+
+impl AudioBeatState {
+    fn from_ffi(raw: &HaloAudioBeatSnapshot) -> Option<Self> {
+        if !raw.phase.is_finite()
+            || !raw.bloom.is_finite()
+            || !raw.energy.is_finite()
+            || !raw.beat_pulse.is_finite()
+            || !raw.bpm.is_finite()
+        {
+            return None;
+        }
+        Some(Self {
+            phase: raw.phase.max(0.0),
+            bloom: raw.bloom.clamp(0.0, 1.0),
+            energy: raw.energy.clamp(0.0, 1.0),
+            beat_pulse: raw.beat_pulse.clamp(0.0, 1.0),
+            bpm: if raw.bpm > 0.0 {
+                raw.bpm.clamp(30.0, 240.0)
+            } else {
+                120.0
+            },
+            is_playing: raw.is_playing != 0,
+        })
+    }
+
+    fn to_overlay_snapshot(self, track_generation: u64) -> OverlayAudioBeatSnapshot {
+        OverlayAudioBeatSnapshot {
+            track_generation,
+            phase: self.phase,
+            bloom: self.bloom,
+            energy: self.energy,
+            beat_pulse: self.beat_pulse,
+            bpm: self.bpm,
+            is_playing: self.is_playing,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct HaloOverlayDiagnostics {
+    pub struct_size: u32,
+    pub active_backend: i32,
+    pub presentation_state: i32,
+    pub fallback_reason: i32,
+    pub is_visible: u8,
+    pub is_click_through_verified: u8,
+    pub is_capture_allowed: u8,
+    pub force_classic_fallback: u8,
+    pub last_fault_injection: u32,
+    pub overlay_thread_id: u64,
+    pub hwnd_owner_thread_id: u64,
+    pub frame_count: u64,
+    pub present_count: u64,
+    pub last_cpu_render_us: u64,
+    pub last_present_wait_us: u64,
+    pub min_frame_interval_us: u64,
+    pub max_frame_interval_us: u64,
+    pub avg_frame_interval_us: u64,
+    pub mailbox_updates: u64,
+    pub mailbox_coalesced: u64,
+    pub hidden_wakeups: u64,
+    pub hidden_audio_suppressed: u64,
+    pub stale_audio_rejected: u64,
+    pub device_recovery_attempts: u64,
+    pub dpi_change_count: u64,
+    pub gpu_cache_bytes: u64,
+    pub swapchain_estimated_bytes: u64,
+    pub shutdown_duration_us: u64,
+}
+
+impl HaloOverlayDiagnostics {
+    fn from_snapshot(s: &OverlayDiagnosticsSnapshot) -> Self {
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            active_backend: s.active_backend as i32,
+            presentation_state: s.presentation_state as i32,
+            fallback_reason: s.fallback_reason as i32,
+            is_visible: u8::from(s.is_visible),
+            is_click_through_verified: u8::from(s.is_click_through_verified),
+            is_capture_allowed: u8::from(s.is_capture_allowed),
+            force_classic_fallback: u8::from(s.force_classic_fallback),
+            last_fault_injection: 0,
+            overlay_thread_id: s.overlay_thread_id,
+            hwnd_owner_thread_id: s.hwnd_owner_thread_id,
+            frame_count: s.frame_count,
+            present_count: s.present_count,
+            last_cpu_render_us: s.last_cpu_render_us,
+            last_present_wait_us: s.last_present_wait_us,
+            min_frame_interval_us: s.min_frame_interval_us,
+            max_frame_interval_us: s.max_frame_interval_us,
+            avg_frame_interval_us: s.avg_frame_interval_us,
+            mailbox_updates: s.mailbox_updates,
+            mailbox_coalesced: s.mailbox_coalesced,
+            hidden_wakeups: s.hidden_wakeups,
+            hidden_audio_suppressed: s.hidden_audio_suppressed,
+            stale_audio_rejected: s.stale_audio_rejected,
+            device_recovery_attempts: u64::from(s.device_recovery_attempts),
+            dpi_change_count: u64::from(s.dpi_change_count),
+            gpu_cache_bytes: s.gpu_cache_bytes,
+            swapchain_estimated_bytes: s.swapchain_estimated_bytes,
+            shutdown_duration_us: s.last_shutdown_us,
+        }
+    }
 }
 
 impl HaloLyricsState {
@@ -497,16 +643,19 @@ struct BridgeState {
     latest: StoredSnapshot,
     clock: PlaybackClock,
     sync_engine: SyncEngine,
-    overlay: NativeOverlayWindow,
+    mailbox: Arc<OverlayMailbox>,
+    overlay: Option<OverlayCoordinator>,
+    audio_beat: AudioBeatState,
     stats: Arc<OrchestratorStats>,
     worker: Option<WorkerHandle>,
 }
 
 impl BridgeState {
-    fn new(init_epoch: u64) -> Self {
+    fn new(init_epoch: u64, overlay: OverlayCoordinator) -> Self {
         let active_generation = Arc::new(AtomicU64::new(0));
         let stats = Arc::new(OrchestratorStats::default());
         let worker = WorkerHandle::spawn(init_epoch, active_generation.clone(), stats.clone());
+        let mailbox = overlay.mailbox().clone();
         Self {
             init_epoch,
             has_snapshot: false,
@@ -524,7 +673,9 @@ impl BridgeState {
             latest: StoredSnapshot::new(),
             clock: PlaybackClock::new(),
             sync_engine: SyncEngine::new(),
-            overlay: NativeOverlayWindow::new(),
+            mailbox,
+            overlay: Some(overlay),
+            audio_beat: AudioBeatState::default(),
             stats,
             worker: Some(worker),
         }
@@ -532,75 +683,137 @@ impl BridgeState {
 }
 
 static INIT_EPOCH_COUNTER: AtomicU64 = AtomicU64::new(0);
+static INIT_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
 static BRIDGE_STATE: Mutex<Option<BridgeState>> = Mutex::new(None);
 
-fn apply_fetch_event(expected_epoch: u64, event: FetchEvent) {
-    let Ok(mut guard) = BRIDGE_STATE.lock() else {
-        return;
+fn query_overlay_sync_eval(expected_epoch: u64, now_ns: u64) -> SyncEvalResult {
+    let (eval, mailbox_opt) = {
+        let mut guard = match BRIDGE_STATE.lock() {
+            Ok(g) => g,
+            Err(_) => return SyncEvalResult::default(),
+        };
+        let Some(state) = guard.as_mut() else {
+            return SyncEvalResult::default();
+        };
+        if state.init_epoch != expected_epoch {
+            return SyncEvalResult::default();
+        }
+        let query_ns = if now_ns == 0 {
+            monotonic_now_ns()
+        } else {
+            now_ns
+        };
+        let est = state.clock.estimate_at(query_ns);
+        let active_gen = state.active_generation.load(Ordering::Acquire);
+        let source_state = map_overlay_source_state(state.lyrics_status);
+        let (doc, frame) = if state.document_generation == active_gen
+            && let Some(doc) = state.sync_engine.document().cloned()
+        {
+            let frame = state.sync_engine.query(est.estimated_position_ms);
+            (Some(doc), Some(frame))
+        } else {
+            (None, None)
+        };
+        let effective_ms = frame.as_ref().map_or_else(
+            || state.sync_engine.apply_offset(est.estimated_position_ms),
+            |f| f.effective_position_ms,
+        );
+        let eval = SyncEvalResult {
+            track_generation: active_gen,
+            source_state,
+            is_advancing: est.is_advancing,
+            effective_position_ms: effective_ms,
+            playback_rate: state.latest.playback_rate,
+            doc,
+            frame,
+            audio_beat: OverlayAudioBeatSnapshot::default(),
+        };
+        (eval, Some(state.mailbox.clone()))
     };
-    let Some(state) = guard.as_mut() else {
-        return;
-    };
-    if state.init_epoch != expected_epoch {
-        return;
+    let mut out = eval;
+    if let Some(mb) = mailbox_opt {
+        let beat = mb.current_audio_beat();
+        if beat.track_generation == out.track_generation {
+            out.audio_beat = beat;
+        }
     }
+    out
+}
 
-    let current_gen = state.active_generation.load(Ordering::Acquire);
-    match event {
-        FetchEvent::CacheHit {
-            generation,
-            doc,
-            from_disk: _,
-        } => {
-            if generation != current_gen {
-                state
-                    .stats
-                    .stale_results_discarded
-                    .fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            install_lyrics_document(state, generation, doc, true);
+fn apply_fetch_event(expected_epoch: u64, event: FetchEvent) {
+    let notify_mailbox: (Arc<OverlayMailbox>, u64);
+    {
+        let Ok(mut guard) = BRIDGE_STATE.lock() else {
+            return;
+        };
+        let Some(state) = guard.as_mut() else {
+            return;
+        };
+        if state.init_epoch != expected_epoch {
+            return;
         }
-        FetchEvent::Partial { generation, doc } => {
-            if generation != current_gen {
-                state
-                    .stats
-                    .stale_results_discarded
-                    .fetch_add(1, Ordering::Relaxed);
-                return;
+
+        let current_gen = state.active_generation.load(Ordering::Acquire);
+        match event {
+            FetchEvent::CacheHit {
+                generation,
+                doc,
+                from_disk: _,
+            } => {
+                if generation != current_gen {
+                    state
+                        .stats
+                        .stale_results_discarded
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                install_lyrics_document(state, generation, doc, true);
+                notify_mailbox = (state.mailbox.clone(), generation);
             }
-            install_lyrics_document(state, generation, doc, false);
-        }
-        FetchEvent::Completed {
-            generation,
-            outcome,
-            doc,
-            elapsed_ms: _,
-        } => {
-            if generation != current_gen {
-                state
-                    .stats
-                    .stale_results_discarded
-                    .fetch_add(1, Ordering::Relaxed);
-                return;
+            FetchEvent::Partial { generation, doc } => {
+                if generation != current_gen {
+                    state
+                        .stats
+                        .stale_results_discarded
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                install_lyrics_document(state, generation, doc, false);
+                notify_mailbox = (state.mailbox.clone(), generation);
             }
-            if let Some(d) = doc {
-                let from_cache = matches!(
-                    outcome,
-                    RequestOutcome::CacheHitMemory | RequestOutcome::CacheHitDisk
-                );
-                install_lyrics_document(state, generation, d, from_cache);
-            } else {
-                state.cache_hit = false;
-                state.lyrics_status = match outcome {
-                    RequestOutcome::OfflineMiss => HaloLyricsStatus::OfflineMiss,
-                    RequestOutcome::Cancelled => HaloLyricsStatus::Cancelled,
-                    RequestOutcome::TimedOut => HaloLyricsStatus::Error,
-                    _ => HaloLyricsStatus::NotFound,
-                };
+            FetchEvent::Completed {
+                generation,
+                outcome,
+                doc,
+                elapsed_ms: _,
+            } => {
+                if generation != current_gen {
+                    state
+                        .stats
+                        .stale_results_discarded
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                if let Some(d) = doc {
+                    let from_cache = matches!(
+                        outcome,
+                        RequestOutcome::CacheHitMemory | RequestOutcome::CacheHitDisk
+                    );
+                    install_lyrics_document(state, generation, d, from_cache);
+                } else {
+                    state.cache_hit = false;
+                    state.lyrics_status = match outcome {
+                        RequestOutcome::OfflineMiss => HaloLyricsStatus::OfflineMiss,
+                        RequestOutcome::Cancelled => HaloLyricsStatus::Cancelled,
+                        RequestOutcome::TimedOut => HaloLyricsStatus::Error,
+                        _ => HaloLyricsStatus::NotFound,
+                    };
+                }
+                notify_mailbox = (state.mailbox.clone(), generation);
             }
         }
     }
+    notify_mailbox.0.notify_sync_changed(notify_mailbox.1);
 }
 
 fn install_lyrics_document(
@@ -699,42 +912,79 @@ pub extern "C" fn halo_bridge_init(expected_abi_version: u32) -> i32 {
             return HaloBridgeStatus::AbiMismatch;
         }
 
-        let mut guard = match BRIDGE_STATE.lock() {
+        let _lifecycle_guard = match INIT_LIFECYCLE_LOCK.lock() {
             Ok(g) => g,
-            Err(_) => return HaloBridgeStatus::Poisoned,
+            Err(poisoned) => poisoned.into_inner(),
         };
 
+        {
+            let guard = match BRIDGE_STATE.lock() {
+                Ok(g) => g,
+                Err(_) => return HaloBridgeStatus::Poisoned,
+            };
+            if guard.is_some() {
+                return HaloBridgeStatus::Ok;
+            }
+        }
+
+        let epoch = INIT_EPOCH_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
+        let query_cb: SyncQueryFn = Arc::new(move |now_ns| query_overlay_sync_eval(epoch, now_ns));
+        let Ok(coord) = OverlayCoordinator::start(query_cb) else {
+            return HaloBridgeStatus::Poisoned;
+        };
+
+        let mut guard = match BRIDGE_STATE.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                let mut coord = coord;
+                coord.shutdown();
+                return HaloBridgeStatus::Poisoned;
+            }
+        };
         if guard.is_none() {
-            let epoch = INIT_EPOCH_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
-            *guard = Some(BridgeState::new(epoch));
+            *guard = Some(BridgeState::new(epoch, coord));
+        } else {
+            drop(guard);
+            let mut coord = coord;
+            coord.shutdown();
         }
 
         HaloBridgeStatus::Ok
     })
 }
 
-/// Shuts down the Rust bridge subsystem, cancels active tasks, and joins worker threads outside locks.
+/// Shuts down the Rust bridge subsystem, cancels active tasks, and joins worker + overlay threads outside locks.
 #[unsafe(no_mangle)]
 pub extern "C" fn halo_bridge_shutdown() -> i32 {
     ffi_guard(|| {
+        let _lifecycle_guard = match INIT_LIFECYCLE_LOCK.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+
         let mut worker: Option<WorkerHandle> = None;
+        let mut overlay: Option<OverlayCoordinator> = None;
         match BRIDGE_STATE.lock() {
             Ok(mut guard) => {
                 if let Some(mut state) = guard.take() {
-                    state.overlay.shutdown();
+                    overlay = state.overlay.take();
                     worker = state.worker.take();
                 }
             }
             Err(poisoned) => {
                 let mut guard = poisoned.into_inner();
                 if let Some(mut state) = guard.take() {
-                    state.overlay.shutdown();
+                    overlay = state.overlay.take();
                     worker = state.worker.take();
                 }
                 BRIDGE_STATE.clear_poison();
             }
         }
 
+        // Shutdown dedicated Win32/DX overlay thread OUTSIDE BRIDGE_STATE to guarantee zero deadlocks.
+        if let Some(mut coord) = overlay {
+            coord.shutdown();
+        }
         if let Some(mut handle) = worker {
             let _ = handle.shutdown_tx.send(true);
             let _ = handle.lookup_tx.send(None);
@@ -967,6 +1217,9 @@ pub unsafe extern "C" fn halo_bridge_submit_snapshot(snapshot: *const HaloPlayba
             }
         }
 
+        let mailbox = state.mailbox.clone();
+        drop(guard);
+        mailbox.notify_sync_changed(effective_gen);
         HaloBridgeStatus::Ok
     })
 }
@@ -1248,14 +1501,21 @@ pub unsafe extern "C" fn halo_bridge_copy_lyrics_diagnostics(
 #[unsafe(no_mangle)]
 pub extern "C" fn halo_bridge_set_lyrics_offset_ms(offset_ms: i64) -> i32 {
     ffi_guard(|| {
-        let mut guard = match BRIDGE_STATE.lock() {
-            Ok(g) => g,
-            Err(_) => return HaloBridgeStatus::Poisoned,
+        let (mailbox, active_gen) = {
+            let mut guard = match BRIDGE_STATE.lock() {
+                Ok(g) => g,
+                Err(_) => return HaloBridgeStatus::Poisoned,
+            };
+            let Some(state) = guard.as_mut() else {
+                return HaloBridgeStatus::NotInitialized;
+            };
+            state.sync_engine.set_global_offset_ms(offset_ms);
+            (
+                state.mailbox.clone(),
+                state.active_generation.load(Ordering::Acquire),
+            )
         };
-        let Some(state) = guard.as_mut() else {
-            return HaloBridgeStatus::NotInitialized;
-        };
-        state.sync_engine.set_global_offset_ms(offset_ms);
+        mailbox.notify_sync_changed(active_gen);
         HaloBridgeStatus::Ok
     })
 }
@@ -1345,6 +1605,9 @@ pub unsafe extern "C" fn halo_bridge_submit_synthetic_lyrics(
             return HaloBridgeStatus::InvalidArgument;
         };
         install_lyrics_document(state, track_generation, Arc::new(doc), false);
+        let mailbox = state.mailbox.clone();
+        drop(guard);
+        mailbox.notify_sync_changed(track_generation);
         HaloBridgeStatus::Ok
     })
 }
@@ -1366,14 +1629,17 @@ fn map_overlay_source_state(status: HaloLyricsStatus) -> OverlaySourceState {
 #[unsafe(no_mangle)]
 pub extern "C" fn halo_bridge_set_lyrics_enabled(enabled: u8) -> i32 {
     ffi_guard(|| {
-        let mut guard = match BRIDGE_STATE.lock() {
-            Ok(g) => g,
-            Err(_) => return HaloBridgeStatus::Poisoned,
+        let mailbox = {
+            let guard = match BRIDGE_STATE.lock() {
+                Ok(g) => g,
+                Err(_) => return HaloBridgeStatus::Poisoned,
+            };
+            let Some(state) = guard.as_ref() else {
+                return HaloBridgeStatus::NotInitialized;
+            };
+            state.mailbox.clone()
         };
-        let Some(state) = guard.as_mut() else {
-            return HaloBridgeStatus::NotInitialized;
-        };
-        state.overlay.set_enabled(enabled != 0);
+        mailbox.set_enabled(enabled != 0);
         HaloBridgeStatus::Ok
     })
 }
@@ -1385,72 +1651,153 @@ pub extern "C" fn halo_bridge_set_lyrics_style(style_kind: i32) -> i32 {
         let Some(style) = LyricsRenderStyle::from_raw(style_kind) else {
             return HaloBridgeStatus::InvalidArgument;
         };
-        let mut guard = match BRIDGE_STATE.lock() {
-            Ok(g) => g,
-            Err(_) => return HaloBridgeStatus::Poisoned,
+        let mailbox = {
+            let guard = match BRIDGE_STATE.lock() {
+                Ok(g) => g,
+                Err(_) => return HaloBridgeStatus::Poisoned,
+            };
+            let Some(state) = guard.as_ref() else {
+                return HaloBridgeStatus::NotInitialized;
+            };
+            state.mailbox.clone()
         };
-        let Some(state) = guard.as_mut() else {
-            return HaloBridgeStatus::NotInitialized;
-        };
-        state.overlay.set_style(style);
+        mailbox.set_style(style);
         HaloBridgeStatus::Ok
     })
 }
 
-/// Evaluates synchronization state and renders/updates the native Rust lyrics overlay if needed.
+/// Legacy compatibility tick; the dedicated Rust overlay thread renders autonomously at render cadence.
 #[unsafe(no_mangle)]
-pub extern "C" fn halo_bridge_update_lyrics_overlay(now_monotonic_ns: u64) -> i32 {
-    ffi_guard(|| {
-        let mut guard = match BRIDGE_STATE.lock() {
-            Ok(g) => g,
-            Err(_) => return HaloBridgeStatus::Poisoned,
-        };
-        let Some(state) = guard.as_mut() else {
-            return HaloBridgeStatus::NotInitialized;
-        };
-
-        if !state.overlay.is_enabled() {
-            if state.overlay.is_visible() {
-                state.overlay.hide();
+pub extern "C" fn halo_bridge_update_lyrics_overlay(_now_monotonic_ns: u64) -> i32 {
+    ffi_guard(|| match BRIDGE_STATE.lock() {
+        Ok(guard) => {
+            if guard.is_some() {
+                HaloBridgeStatus::Ok
+            } else {
+                HaloBridgeStatus::NotInitialized
             }
-            return HaloBridgeStatus::Ok;
         }
-
-        let query_ns = if now_monotonic_ns == 0 {
-            monotonic_now_ns()
-        } else {
-            now_monotonic_ns
-        };
-        let est = state.clock.estimate_at(query_ns);
-        let active_gen = state.active_generation.load(Ordering::Acquire);
-        let source_state = map_overlay_source_state(state.lyrics_status);
-
-        let (doc, frame) = if state.document_generation == active_gen
-            && let Some(doc) = state.sync_engine.document().cloned()
-        {
-            let frame = state.sync_engine.query(est.estimated_position_ms);
-            (Some(doc), Some(frame))
-        } else {
-            (None, None)
-        };
-
-        state
-            .overlay
-            .update(active_gen, source_state, doc.as_ref(), frame.as_ref());
-        HaloBridgeStatus::Ok
+        Err(_) => HaloBridgeStatus::Poisoned,
     })
 }
 
 /// Returns `1` if the native Rust lyrics overlay window is currently visible, `0` otherwise.
 #[unsafe(no_mangle)]
 pub extern "C" fn halo_bridge_is_lyrics_overlay_visible() -> u8 {
-    catch_unwind(AssertUnwindSafe(|| match BRIDGE_STATE.lock() {
-        Ok(guard) => guard
-            .as_ref()
-            .map_or(0, |s| u8::from(s.overlay.is_visible())),
-        Err(_) => 0,
+    catch_unwind(AssertUnwindSafe(|| {
+        let mailbox = match BRIDGE_STATE.lock() {
+            Ok(guard) => guard.as_ref().map(|s| s.mailbox.clone()),
+            Err(_) => return 0,
+        };
+        mailbox.map_or(0, |mb| u8::from(mb.diagnostics().is_visible))
     }))
     .unwrap_or_default()
+}
+
+/// Submits C++ WASAPI `AudioRenderState` scalars across FFI without allocating or waking hidden overlays.
+///
+/// # Safety
+/// - `snapshot` must be either null (rejected with `NullPointer`) or point to a valid, aligned
+///   `HaloAudioBeatSnapshot` readable for `sizeof::<HaloAudioBeatSnapshot>()` bytes during this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn halo_bridge_submit_audio_beat(
+    snapshot: *const HaloAudioBeatSnapshot,
+) -> i32 {
+    ffi_guard(|| {
+        if snapshot.is_null() {
+            return HaloBridgeStatus::NullPointer;
+        }
+        // SAFETY: Checked non-null; caller guarantees valid aligned POD struct for this call.
+        let raw = unsafe { &*snapshot };
+        if raw.struct_size != size_of::<HaloAudioBeatSnapshot>() as u32 {
+            return HaloBridgeStatus::InvalidArgument;
+        }
+        let Some(sanitized) = AudioBeatState::from_ffi(raw) else {
+            return HaloBridgeStatus::InvalidArgument;
+        };
+
+        let (mailbox, active_gen) = {
+            let mut guard = match BRIDGE_STATE.lock() {
+                Ok(g) => g,
+                Err(_) => return HaloBridgeStatus::Poisoned,
+            };
+            let Some(state) = guard.as_mut() else {
+                return HaloBridgeStatus::NotInitialized;
+            };
+            state.audio_beat = sanitized;
+            (
+                state.mailbox.clone(),
+                state.active_generation.load(Ordering::Acquire),
+            )
+        };
+        mailbox.submit_audio_beat(sanitized.to_overlay_snapshot(active_gen));
+        HaloBridgeStatus::Ok
+    })
+}
+
+/// Copies dedicated overlay coordinator diagnostics into `out_diag`.
+///
+/// # Safety
+/// `out_diag` must point to a writable `HaloOverlayDiagnostics` with `struct_size` set.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn halo_bridge_get_overlay_diagnostics(
+    out_diag: *mut HaloOverlayDiagnostics,
+) -> i32 {
+    ffi_guard(|| {
+        if out_diag.is_null() {
+            return HaloBridgeStatus::NullPointer;
+        }
+        // SAFETY: Validated non-null writable destination pointer.
+        let out = unsafe { &mut *out_diag };
+        if out.struct_size != size_of::<HaloOverlayDiagnostics>() as u32 {
+            return HaloBridgeStatus::InvalidArgument;
+        }
+
+        let mailbox = match BRIDGE_STATE.lock() {
+            Ok(g) => match g.as_ref() {
+                Some(s) => s.mailbox.clone(),
+                None => return HaloBridgeStatus::NotInitialized,
+            },
+            Err(_) => return HaloBridgeStatus::Poisoned,
+        };
+        *out = HaloOverlayDiagnostics::from_snapshot(&mailbox.diagnostics());
+        HaloBridgeStatus::Ok
+    })
+}
+
+/// Diagnostic toggle to force Classic V0.1 fallback (`1`) or permit GPU presentation (`0`).
+#[unsafe(no_mangle)]
+pub extern "C" fn halo_bridge_set_forced_lyrics_fallback(force_fallback: u8) -> i32 {
+    ffi_guard(|| {
+        let mailbox = match BRIDGE_STATE.lock() {
+            Ok(g) => match g.as_ref() {
+                Some(s) => s.mailbox.clone(),
+                None => return HaloBridgeStatus::NotInitialized,
+            },
+            Err(_) => return HaloBridgeStatus::Poisoned,
+        };
+        mailbox.set_force_fallback(force_fallback != 0);
+        HaloBridgeStatus::Ok
+    })
+}
+
+/// Diagnostic fault injector (`HALO_OVERLAY_FAULT_*`) for automated GPU recovery tests.
+#[unsafe(no_mangle)]
+pub extern "C" fn halo_bridge_inject_overlay_fault(fault_kind: i32) -> i32 {
+    ffi_guard(|| {
+        let Some(fault) = GpuFaultInjection::from_raw(fault_kind) else {
+            return HaloBridgeStatus::InvalidArgument;
+        };
+        let mailbox = match BRIDGE_STATE.lock() {
+            Ok(g) => match g.as_ref() {
+                Some(s) => s.mailbox.clone(),
+                None => return HaloBridgeStatus::NotInitialized,
+            },
+            Err(_) => return HaloBridgeStatus::Poisoned,
+        };
+        mailbox.inject_fault(fault);
+        HaloBridgeStatus::Ok
+    })
 }
 
 #[cfg(test)]
@@ -1908,19 +2255,231 @@ mod tests {
             halo_bridge_set_lyrics_enabled(1),
             HaloBridgeStatus::Ok as i32
         );
-        assert_eq!(
-            halo_bridge_update_lyrics_overlay(0),
-            HaloBridgeStatus::Ok as i32
-        );
+        let on_deadline = std::time::Instant::now() + Duration::from_millis(600);
+        while halo_bridge_is_lyrics_overlay_visible() == 0
+            && std::time::Instant::now() < on_deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(halo_bridge_is_lyrics_overlay_visible(), 1);
 
         assert_eq!(
             halo_bridge_set_lyrics_enabled(0),
             HaloBridgeStatus::Ok as i32
         );
+        let off_deadline = std::time::Instant::now() + Duration::from_millis(600);
+        while halo_bridge_is_lyrics_overlay_visible() != 0
+            && std::time::Instant::now() < off_deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(halo_bridge_is_lyrics_overlay_visible(), 0);
 
         assert_eq!(halo_bridge_shutdown(), HaloBridgeStatus::Ok as i32);
         assert_eq!(halo_bridge_is_lyrics_overlay_visible(), 0);
+    }
+
+    #[test]
+    fn audio_beat_abi_layout_validation_and_reserved_styles() {
+        use std::mem::{align_of, offset_of};
+
+        assert_eq!(size_of::<HaloAudioBeatSnapshot>(), 32);
+        assert_eq!(align_of::<HaloAudioBeatSnapshot>(), 4);
+        assert_eq!(offset_of!(HaloAudioBeatSnapshot, struct_size), 0);
+        assert_eq!(offset_of!(HaloAudioBeatSnapshot, phase), 4);
+        assert_eq!(offset_of!(HaloAudioBeatSnapshot, bloom), 8);
+        assert_eq!(offset_of!(HaloAudioBeatSnapshot, energy), 12);
+        assert_eq!(offset_of!(HaloAudioBeatSnapshot, beat_pulse), 16);
+        assert_eq!(offset_of!(HaloAudioBeatSnapshot, bpm), 20);
+        assert_eq!(offset_of!(HaloAudioBeatSnapshot, is_playing), 24);
+        assert_eq!(offset_of!(HaloAudioBeatSnapshot, reserved), 25);
+
+        let _guard = TEST_LOCK.lock().unwrap();
+        let _ = halo_bridge_shutdown();
+        assert_eq!(
+            halo_bridge_init(HALO_BRIDGE_ABI_VERSION),
+            HaloBridgeStatus::Ok as i32
+        );
+
+        // Reserved unimplemented styles 1..=6 must be rejected without mutating state.
+        for reserved_id in 1..=6 {
+            assert_eq!(
+                halo_bridge_set_lyrics_style(reserved_id),
+                HaloBridgeStatus::InvalidArgument as i32
+            );
+        }
+
+        // Null / size mismatch / non-finite floats must be rejected safely.
+        // SAFETY: Explicit null pointer test.
+        let res_null = unsafe { halo_bridge_submit_audio_beat(std::ptr::null()) };
+        assert_eq!(res_null, HaloBridgeStatus::NullPointer as i32);
+
+        let valid_beat = HaloAudioBeatSnapshot {
+            struct_size: size_of::<HaloAudioBeatSnapshot>() as u32,
+            phase: 12.5,
+            bloom: 0.75,
+            energy: 0.62,
+            beat_pulse: 0.91,
+            bpm: 128.0,
+            is_playing: 1,
+            reserved: [0; 7],
+        };
+        let mut wrong_size = valid_beat;
+        wrong_size.struct_size = 8;
+        // SAFETY: Valid stack struct reference.
+        let res_wrong = unsafe { halo_bridge_submit_audio_beat(&wrong_size) };
+        assert_eq!(res_wrong, HaloBridgeStatus::InvalidArgument as i32);
+
+        for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut bad_beat = valid_beat;
+            bad_beat.beat_pulse = bad_val;
+            // SAFETY: Valid stack struct reference.
+            let res_bad = unsafe { halo_bridge_submit_audio_beat(&bad_beat) };
+            assert_eq!(res_bad, HaloBridgeStatus::InvalidArgument as i32);
+        }
+
+        // Valid beat accepted silently while overlay stays disabled & hidden.
+        // SAFETY: Valid stack struct reference.
+        let res_ok = unsafe { halo_bridge_submit_audio_beat(&valid_beat) };
+        assert_eq!(res_ok, HaloBridgeStatus::Ok as i32);
+        assert_eq!(halo_bridge_is_lyrics_overlay_visible(), 0);
+        {
+            let guard = BRIDGE_STATE.lock().unwrap();
+            let s = guard.as_ref().unwrap();
+            assert!(s.audio_beat.is_playing);
+            assert!((s.audio_beat.bpm - 128.0).abs() < f32::EPSILON);
+            assert!((s.audio_beat.phase - 12.5).abs() < f32::EPSILON);
+        }
+
+        assert_eq!(halo_bridge_shutdown(), HaloBridgeStatus::Ok as i32);
+    }
+
+    #[test]
+    fn stage1_overlay_abi_thread_ownership_fault_recovery_and_stale_audio_rejection() {
+        use std::mem::{align_of, offset_of};
+
+        assert_eq!(size_of::<HaloOverlayDiagnostics>(), 176);
+        assert_eq!(align_of::<HaloOverlayDiagnostics>(), 8);
+        assert_eq!(offset_of!(HaloOverlayDiagnostics, overlay_thread_id), 24);
+        assert_eq!(
+            offset_of!(HaloOverlayDiagnostics, shutdown_duration_us),
+            168
+        );
+
+        let _guard = TEST_LOCK.lock().unwrap();
+        let _ = halo_bridge_shutdown();
+        assert_eq!(
+            halo_bridge_init(HALO_BRIDGE_ABI_VERSION),
+            HaloBridgeStatus::Ok as i32
+        );
+
+        let now = monotonic_now_ns();
+        let mut snap = base_snapshot(1);
+        snap.track_generation = 42;
+        snap.observed_monotonic_ns = now;
+        snap.position_anchor_monotonic_ns = now;
+        snap.position_100ns = 1_500 * 10_000;
+        assert_eq!(
+            // SAFETY: Valid stack snapshot reference for synchronous FFI call.
+            unsafe { halo_bridge_submit_snapshot(&snap) },
+            HaloBridgeStatus::Ok as i32
+        );
+        let lrc = "[00:01.00]Hello <00:02.00>GPU <00:04.00>World\n[00:06.00]Next Line";
+        assert_eq!(
+            // SAFETY: Valid UTF-8 slices for synchronous FFI call.
+            unsafe {
+                halo_bridge_submit_synthetic_lyrics(42, 2, make_slice("lastwave"), make_slice(lrc))
+            },
+            HaloBridgeStatus::Ok as i32
+        );
+
+        assert_eq!(
+            halo_bridge_set_lyrics_enabled(1),
+            HaloBridgeStatus::Ok as i32
+        );
+
+        // Submit audio beat while visible, then inject one-shot device loss via C ABI (5 = ForceDeviceRemovedOnce).
+        let valid_audio = HaloAudioBeatSnapshot {
+            struct_size: size_of::<HaloAudioBeatSnapshot>() as u32,
+            phase: 1.0,
+            bloom: 0.4,
+            energy: 0.5,
+            beat_pulse: 0.8,
+            bpm: 120.0,
+            is_playing: 1,
+            reserved: [0; 7],
+        };
+        assert_eq!(
+            // SAFETY: Valid stack audio beat snapshot reference.
+            unsafe { halo_bridge_submit_audio_beat(&valid_audio) },
+            HaloBridgeStatus::Ok as i32
+        );
+
+        let mut diag =
+            HaloOverlayDiagnostics::from_snapshot(&OverlayDiagnosticsSnapshot::default());
+        let deadline = std::time::Instant::now() + Duration::from_millis(600);
+        while std::time::Instant::now() < deadline {
+            assert_eq!(
+                // SAFETY: Valid writable stack diagnostics struct pointer.
+                unsafe { halo_bridge_get_overlay_diagnostics(&mut diag) },
+                HaloBridgeStatus::Ok as i32
+            );
+            if diag.present_count >= 1 && diag.is_visible == 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        assert_ne!(diag.overlay_thread_id, 0);
+        assert_eq!(diag.hwnd_owner_thread_id, diag.overlay_thread_id);
+        assert_eq!(diag.is_visible, 1);
+        assert_eq!(diag.is_click_through_verified, 1);
+        assert_eq!(diag.is_capture_allowed, 1);
+        assert!(
+            matches!(diag.active_backend, 1 | 2),
+            "expected GPU DComp backend on Windows, got {}",
+            diag.active_backend
+        );
+
+        // Inject one-shot device loss via C ABI and verify recovery.
+        assert_eq!(
+            halo_bridge_inject_overlay_fault(5),
+            HaloBridgeStatus::Ok as i32
+        );
+        let rec_deadline = std::time::Instant::now() + Duration::from_millis(600);
+        while std::time::Instant::now() < rec_deadline {
+            assert_eq!(
+                // SAFETY: Valid writable stack diagnostics struct pointer.
+                unsafe { halo_bridge_get_overlay_diagnostics(&mut diag) },
+                HaloBridgeStatus::Ok as i32
+            );
+            if diag.device_recovery_attempts >= 1 && diag.is_visible == 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(diag.device_recovery_attempts >= 1);
+
+        // Forced Classic fallback via C ABI switches backend cleanly.
+        assert_eq!(
+            halo_bridge_set_forced_lyrics_fallback(1),
+            HaloBridgeStatus::Ok as i32
+        );
+        let fb_deadline = std::time::Instant::now() + Duration::from_millis(600);
+        while std::time::Instant::now() < fb_deadline {
+            assert_eq!(
+                // SAFETY: Valid writable stack diagnostics struct pointer.
+                unsafe { halo_bridge_get_overlay_diagnostics(&mut diag) },
+                HaloBridgeStatus::Ok as i32
+            );
+            if diag.active_backend == 3 && diag.is_visible == 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(diag.active_backend, 3);
+        assert_eq!(diag.is_visible, 1);
+
+        assert_eq!(halo_bridge_shutdown(), HaloBridgeStatus::Ok as i32);
     }
 }
