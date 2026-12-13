@@ -10,7 +10,7 @@ extern "C" {
 // Explicit ABI semantic version (Major.Minor).
 // Breaking layout/signature changes bump MAJOR; backwards-compatible additions bump MINOR.
 #define HALO_BRIDGE_ABI_VERSION_MAJOR 1u
-#define HALO_BRIDGE_ABI_VERSION_MINOR 4u
+#define HALO_BRIDGE_ABI_VERSION_MINOR 5u
 #define HALO_BRIDGE_ABI_VERSION ((HALO_BRIDGE_ABI_VERSION_MAJOR << 16) | HALO_BRIDGE_ABI_VERSION_MINOR)
 
 // Status codes returned across the C ABI (explicit int32_t representation).
@@ -287,6 +287,45 @@ typedef struct HaloOverlayDiagnostics {
     uint64_t shutdown_duration_us;
 } HaloOverlayDiagnostics;
 
+// Asynchronous decoded GSMTC cover handoff (80 bytes, 8-byte aligned).
+// `pixel_format`: 0 = PremulBgra8, 1 = StraightRgba8.
+// When `min(source_width, source_height) < 600`, `pixels_ptr`/`pixels_len` may be null/0
+// and Rust activates Halo's palette gradient scrim fallback cleanly.
+typedef struct HaloArtworkSnapshot {
+    uint32_t struct_size;
+    uint32_t pixel_format;
+    uint64_t track_generation;
+    uint32_t source_width;
+    uint32_t source_height;
+    uint32_t decoded_width;
+    uint32_t decoded_height;
+    const uint8_t* pixels_ptr;
+    size_t pixels_len;
+    float hot_rgba[4];
+    float deep_rgba[4];
+} HaloArtworkSnapshot;
+
+// Stage 2 (Spectrum) internal shared rendering service telemetry (112 bytes, 8-byte aligned).
+// Distinguishes explicit cache byte budgets from total driver/swapchain allocations.
+typedef struct HaloSpectrumDiagnostics {
+    uint32_t struct_size;
+    int32_t artwork_display_mode;
+    uint32_t artwork_width;
+    uint32_t artwork_height;
+    uint64_t device_generation;
+    uint64_t resource_reconstructions;
+    uint64_t hidden_evictions;
+    uint64_t text_cache_entries;
+    uint64_t text_cache_hits;
+    uint64_t text_cache_misses;
+    uint64_t sprite_atlas_bytes;
+    uint64_t word_glow_cache_bytes;
+    uint64_t word_glow_evictions;
+    uint64_t settled_card_cache_bytes;
+    uint64_t settled_card_evictions;
+    uint64_t artwork_cache_bytes;
+} HaloSpectrumDiagnostics;
+
 // Query compiled Rust ABI version ((MAJOR << 16) | MINOR). Thread-safe, lock-free.
 uint32_t halo_bridge_abi_version(void);
 
@@ -366,6 +405,15 @@ int32_t halo_bridge_set_forced_lyrics_fallback(uint8_t force_fallback);
 
 // Diagnostic fault injection (`HALO_OVERLAY_FAULT_*`) for automated GPU device-loss recovery tests.
 int32_t halo_bridge_inject_overlay_fault(int32_t fault_kind);
+
+// Submit generation-validated GSMTC decoded artwork or palette scrim metadata asynchronously.
+int32_t halo_bridge_submit_track_artwork(const HaloArtworkSnapshot* artwork);
+
+// Retrieve Stage 2 shared typography, sprite atlas, cache, and artwork diagnostics.
+int32_t halo_bridge_get_spectrum_diagnostics(HaloSpectrumDiagnostics* out_diag);
+
+// Diagnostic test-surface toggle exercising Stage 2 shared GPU services without exposing a public style.
+int32_t halo_bridge_set_spectrum_diagnostic_surface(uint8_t enabled);
 
 #ifdef __cplusplus
 }
