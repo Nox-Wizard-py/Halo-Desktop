@@ -49,6 +49,26 @@ impl Default for SyncEvalResult {
 
 pub type SyncQueryFn = Arc<dyn Fn(u64) -> SyncEvalResult + Send + Sync>;
 
+/// Frame scheduling policy distinguishing discrete V0.1 cue wakes from future high-refresh loops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FrameScheduleMode {
+    #[default]
+    Discrete,
+    ContinuousAnimated,
+}
+
+/// Computes next wait interval in ms; animated future styles bypass any 16 ms discrete floor.
+pub fn compute_next_schedule_wait_ms(
+    mode: FrameScheduleMode,
+    eval: &SyncEvalResult,
+    animation_active: bool,
+) -> Option<u32> {
+    if mode == FrameScheduleMode::ContinuousAnimated && animation_active {
+        return Some(0);
+    }
+    compute_next_cue_delay_ms(eval)
+}
+
 /// Computes the earliest upcoming lyric or word transition interval in milliseconds
 /// so discrete sleeping overlays wake cleanly even without continuous 60 Hz snapshots.
 pub fn compute_next_cue_delay_ms(eval: &SyncEvalResult) -> Option<u32> {
@@ -120,7 +140,19 @@ mod win_coord {
         FaultInjectionController, GpuPresentationContext, PresentOutcome, qpc_elapsed_us,
         qpc_frequency, qpc_now, take_display_dirty_flag,
     };
+    use crate::gpu_resources::gpu_services::{
+        ArtworkTextureManager, SettledCardCache, SharedGlassMaterial, TextureSpriteAtlas,
+        WordGlowCache,
+    };
+    use crate::gpu_resources::{
+        ArtworkSubmission, GlassMaterialSpec, SettledCardKey, SpriteKind, WordGlowKey,
+    };
+    use crate::overlay::OverlayContent;
     use crate::overlay::d2d_classic::ClassicFallbackWindow;
+    use crate::typography::dwrite_engine::TypographyEngine;
+    use crate::typography::{
+        FontFamilyKind, IndexedText, RectF, TypographyFormatSpec, TypographyLayoutKey,
+    };
 
     const IDLE_EVICT_DELAY_MS: u64 = 15_000;
     const MAX_HARDWARE_RECOVERY_ATTEMPTS: u32 = 3;
@@ -173,6 +205,8 @@ mod win_coord {
         fault_injection: GpuFaultInjection,
         fault_pending: bool,
         sync_dirty: bool,
+        diagnostic_surface_active: bool,
+        pending_artwork: Option<ArtworkSubmission>,
         evict_immediately_on_hide: bool,
         shutdown_requested: bool,
         current_track_gen: u64,
@@ -188,7 +222,9 @@ mod win_coord {
         enabled: bool,
         style: LyricsRenderStyle,
         force_fallback: bool,
+        diagnostic_surface_active: bool,
         new_fault: Option<GpuFaultInjection>,
+        pending_artwork: Option<ArtworkSubmission>,
         sync_dirty: bool,
         evict_immediately_on_hide: bool,
         shutdown_requested: bool,
@@ -213,6 +249,8 @@ mod win_coord {
                     fault_injection: GpuFaultInjection::None,
                     fault_pending: false,
                     sync_dirty: false,
+                    diagnostic_surface_active: false,
+                    pending_artwork: None,
                     evict_immediately_on_hide: false,
                     shutdown_requested: false,
                     current_track_gen: 0,
@@ -292,6 +330,28 @@ mod win_coord {
             }
         }
 
+        pub fn set_diagnostic_surface_active(&self, active: bool) {
+            if let Ok(mut st) = self.inner.lock()
+                && st.diagnostic_surface_active != active
+            {
+                st.diagnostic_surface_active = active;
+                self.signal_dirty_locked(&mut st);
+            }
+        }
+
+        pub fn submit_artwork(&self, sub: ArtworkSubmission) {
+            if let Ok(mut st) = self.inner.lock() {
+                let is_newer_or_equal = st
+                    .pending_artwork
+                    .as_ref()
+                    .is_none_or(|prev| sub.track_generation >= prev.track_generation);
+                if is_newer_or_equal {
+                    st.pending_artwork = Some(sub);
+                    self.signal_dirty_locked(&mut st);
+                }
+            }
+        }
+
         pub fn notify_sync_changed(&self, track_generation: u64) {
             if let Ok(mut st) = self.inner.lock() {
                 if st.current_track_gen != track_generation {
@@ -356,7 +416,9 @@ mod win_coord {
                 enabled: st.enabled,
                 style: st.style,
                 force_fallback: st.force_fallback,
+                diagnostic_surface_active: st.diagnostic_surface_active,
                 new_fault: st.fault_pending.then_some(st.fault_injection),
+                pending_artwork: st.pending_artwork.take(),
                 sync_dirty: st.sync_dirty,
                 evict_immediately_on_hide: st.evict_immediately_on_hide,
                 shutdown_requested: st.shutdown_requested,
@@ -554,6 +616,304 @@ mod win_coord {
         }
     }
 
+    struct SharedRenderServices {
+        device_generation: u64,
+        resource_reconstructions: u64,
+        hidden_evictions: u64,
+        last_track_gen: u64,
+        typography: Option<TypographyEngine>,
+        atlas: TextureSpriteAtlas,
+        word_glow: WordGlowCache,
+        settled_cards: SettledCardCache,
+        glass: SharedGlassMaterial,
+        artwork: ArtworkTextureManager,
+    }
+
+    impl SharedRenderServices {
+        fn new() -> Self {
+            Self {
+                device_generation: 0,
+                resource_reconstructions: 0,
+                hidden_evictions: 0,
+                last_track_gen: 0,
+                typography: None,
+                atlas: TextureSpriteAtlas::default(),
+                word_glow: WordGlowCache::default(),
+                settled_cards: SettledCardCache::default(),
+                glass: SharedGlassMaterial::default(),
+                artwork: ArtworkTextureManager::default(),
+            }
+        }
+
+        fn ensure_typography(&mut self) -> Option<&mut TypographyEngine> {
+            if self.typography.is_none() {
+                self.typography = TypographyEngine::create();
+            }
+            self.typography.as_mut()
+        }
+
+        fn bump_device_generation(&mut self, count_reconstruction: bool) {
+            self.device_generation = self.device_generation.saturating_add(1);
+            let had_gpu_assets = self.atlas.estimated_bytes() > 0
+                || self.word_glow.stats().entries > 0
+                || self.settled_cards.stats().entries > 0
+                || self.artwork.current_bitmap().is_some();
+            if count_reconstruction && had_gpu_assets {
+                self.resource_reconstructions = self.resource_reconstructions.saturating_add(1);
+            }
+            self.atlas.invalidate();
+            self.word_glow.on_device_lost(self.device_generation);
+            self.settled_cards.on_device_lost(self.device_generation);
+            self.glass.invalidate();
+            self.artwork.invalidate_gpu(self.device_generation);
+        }
+
+        fn on_dpi_changed(&mut self) {
+            if let Some(t) = &mut self.typography {
+                t.invalidate_dpi();
+            }
+            self.word_glow.on_dpi_changed();
+            self.settled_cards.on_dpi_changed();
+            self.atlas.invalidate();
+        }
+
+        fn on_hidden_evict(&mut self) {
+            self.hidden_evictions = self.hidden_evictions.saturating_add(1);
+            self.atlas.invalidate();
+            self.word_glow.on_device_lost(self.device_generation);
+            self.settled_cards.on_device_lost(self.device_generation);
+            self.glass.invalidate();
+            self.artwork.invalidate_gpu(self.device_generation);
+        }
+
+        fn on_track_changed(&mut self, track_gen: u64) {
+            if track_gen != self.last_track_gen {
+                self.last_track_gen = track_gen;
+                self.word_glow.on_track_changed(track_gen);
+                self.settled_cards.on_track_changed(track_gen);
+                self.artwork.notify_track_generation(track_gen);
+            }
+        }
+
+        fn total_cache_bytes(&self, gpu: &GpuPresentationContext) -> u64 {
+            gpu.estimated_cache_bytes()
+                .saturating_add(self.atlas.estimated_bytes())
+                .saturating_add(self.word_glow.stats().used_bytes as u64)
+                .saturating_add(self.settled_cards.stats().used_bytes as u64)
+        }
+
+        fn publish_diagnostics(&self, d: &mut OverlayDiagnosticsSnapshot) {
+            let text_st = self
+                .typography
+                .as_ref()
+                .map_or_else(Default::default, |t| t.layout_cache_stats());
+            let glow_st = self.word_glow.stats();
+            let card_st = self.settled_cards.stats();
+            let art = self.artwork.meta().diagnostics();
+
+            d.device_generation = self.device_generation;
+            d.resource_reconstructions = self.resource_reconstructions;
+            d.hidden_evictions = self.hidden_evictions;
+            d.text_cache_entries = text_st.entries as u64;
+            d.text_cache_hits = text_st.hits;
+            d.text_cache_misses = text_st.misses;
+            d.sprite_atlas_bytes = self.atlas.estimated_bytes();
+            d.word_glow_cache_bytes = glow_st.used_bytes as u64;
+            d.word_glow_evictions = glow_st.evictions;
+            d.settled_card_cache_bytes = card_st.used_bytes as u64;
+            d.settled_card_evictions = card_st.evictions;
+            d.artwork_width = art.uploaded_width;
+            d.artwork_height = art.uploaded_height;
+            d.artwork_cache_bytes = art.estimated_gpu_bytes;
+            d.artwork_display_mode = art.display_mode;
+        }
+
+        /// Draws an internal diagnostic sheet validating Stage 2 typography, atlas, caches,
+        /// premultiplied glass shell over bright & dark backgrounds, and artwork manager.
+        fn render_diagnostic_surface(
+            &mut self,
+            gpu: &mut GpuPresentationContext,
+            eval: &SyncEvalResult,
+            faults: &mut FaultInjectionController,
+            qpc_freq: u64,
+        ) -> PresentOutcome {
+            use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
+            use windows::Win32::Graphics::Direct2D::ID2D1Brush;
+            use windows::core::Interface;
+
+            let track_gen = eval.track_generation;
+            let _ = self.ensure_typography();
+
+            gpu.render_and_present_custom((64, 64, 520, 260), faults, qpc_freq, |d3d_dev, d3d_ctx, d2d_fac, d2d_dc, d2d_rt, dpi| {
+                let _ = self.atlas.ensure_ready(d3d_dev, d3d_ctx, d2d_dc, self.device_generation, dpi);
+                self.artwork.ensure_gpu_bitmaps(d2d_dc, self.device_generation, dpi);
+
+                let glass_spec = GlassMaterialSpec {
+                    corner_radius_dip: 16.0,
+                    opacity_scale: 1.0,
+                    sheen_progress: Some(0.45),
+                    backdrop_blur_dip: 10.0,
+                    ..GlassMaterialSpec::default()
+                };
+                let _ = self.word_glow.insert_solid_glow_bitmap(
+                    d2d_dc,
+                    WordGlowKey {
+                        track_generation: track_gen,
+                        line_index: 0,
+                        token_index: 0,
+                        font_size_q: 22 * 4,
+                        glow_radius_q: 12,
+                        color_rgba: 0xFF88CCFF,
+                        dpi_q: (dpi * 4.0) as u32,
+                        width_px: 120,
+                        height_px: 44,
+                    },
+                    D2D1_COLOR_F {
+                        r: 0.4,
+                        g: 0.85,
+                        b: 1.0,
+                        a: 0.65,
+                    },
+                    dpi,
+                );
+                let _ = self.settled_cards.insert_card_bitmap(
+                    d2d_dc,
+                    SettledCardKey {
+                        track_generation: track_gen,
+                        line_index: 0,
+                        style_id: 0,
+                        width_px: 360,
+                        height_px: 96,
+                        dpi_q: (dpi * 4.0) as u32,
+                        variant_hash: 1,
+                    },
+                    dpi,
+                    &self.glass,
+                    &glass_spec,
+                );
+
+                // SAFETY: Valid D2D device context inside active BeginDraw on owning thread.
+                unsafe {
+                    d2d_rt.Clear(Some(&D2D1_COLOR_F {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 0.0,
+                    }));
+
+                    // Bright & dark test swatches verifying premultiplied alpha edges on both polarities.
+                    if let Ok(bright_b) = d2d_dc.CreateSolidColorBrush(
+                        &D2D1_COLOR_F { r: 0.92, g: 0.94, b: 0.98, a: 1.0 },
+                        None,
+                    ) {
+                        d2d_dc.FillRectangle(
+                            &D2D_RECT_F { left: 16.0, top: 16.0, right: 250.0, bottom: 244.0 },
+                            &bright_b,
+                        );
+                    }
+                    if let Ok(dark_b) = d2d_dc.CreateSolidColorBrush(
+                        &D2D1_COLOR_F { r: 0.04, g: 0.05, b: 0.08, a: 1.0 },
+                        None,
+                    ) {
+                        d2d_dc.FillRectangle(
+                            &D2D_RECT_F { left: 250.0, top: 16.0, right: 504.0, bottom: 244.0 },
+                            &dark_b,
+                        );
+                    }
+                }
+
+                let card_bounds = RectF {
+                    left: 32.0,
+                    top: 32.0,
+                    width: 456.0,
+                    height: 196.0,
+                };
+                self.glass.paint_shell(
+                    d2d_fac,
+                    d2d_dc,
+                    self.device_generation,
+                    card_bounds,
+                    &glass_spec,
+                    self.artwork.current_bitmap(),
+                );
+
+                // Composite procedural star flare & music glyph from TextureSpriteAtlas cleanly.
+                if let Some(flare) = self.atlas.sprite(SpriteKind::RadialStarFlare) {
+                    // SAFETY: Premultiplied D2D bitmap owned cleanly by atlas.
+                    unsafe {
+                        d2d_rt.DrawBitmap(
+                            flare,
+                            Some(&D2D_RECT_F { left: 48.0, top: 48.0, right: 96.0, bottom: 96.0 }),
+                            0.85,
+                            windows::Win32::Graphics::Direct2D::D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        );
+                    }
+                }
+                if let Some(glyph) = self.atlas.sprite(SpriteKind::GlyphMusic) {
+                    // SAFETY: Premultiplied D2D bitmap owned cleanly by atlas.
+                    unsafe {
+                        d2d_rt.DrawBitmap(
+                            glyph,
+                            Some(&D2D_RECT_F { left: 432.0, top: 48.0, right: 468.0, bottom: 84.0 }),
+                            0.95,
+                            windows::Win32::Graphics::Direct2D::D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        );
+                    }
+                }
+
+                // Shape Unicode text via shared TypographyEngine without leaking drawing effects.
+                if let Some(typo) = &mut self.typography {
+                    let sample = eval
+                        .frame
+                        .as_ref()
+                        .and_then(|f| eval.doc.as_ref().and_then(|d| f.primary_line_index.and_then(|i| d.lines.get(i))))
+                        .map_or("Stage 2 Spectrum ✨ مرحبا", |l| l.text.as_str());
+                    let idx = IndexedText::from_text(sample);
+                    let (u0, l0) = idx.utf16_range_for_slice(0, idx.grapheme_count().min(1));
+                    let key = TypographyLayoutKey::new(
+                        sample,
+                        TypographyFormatSpec::new(FontFamilyKind::SansSerif, None, 22.0, 600, false, true),
+                        380.0,
+                        120.0,
+                        dpi,
+                        crate::model::is_rtl_text(sample),
+                        &[(u0, l0)],
+                    );
+                    if let Some(cached_layout) = typo.get_or_build_layout(key)
+                        // SAFETY: Valid COM device context inside active BeginDraw block on owning thread.
+                        && let Some((wb, accent)) = unsafe {
+                            d2d_dc
+                                .CreateSolidColorBrush(
+                                    &D2D1_COLOR_F { r: 0.98, g: 0.98, b: 1.0, a: 1.0 },
+                                    None,
+                                )
+                                .ok()
+                                .zip(
+                                    d2d_dc
+                                        .CreateSolidColorBrush(
+                                            &D2D1_COLOR_F { r: 0.45, g: 0.85, b: 1.0, a: 1.0 },
+                                            None,
+                                        )
+                                        .ok(),
+                                )
+                        }
+                        && let Ok(wb_base) = wb.cast::<ID2D1Brush>()
+                        && let Ok(acc_base) = accent.cast::<ID2D1Brush>()
+                    {
+                        cached_layout.draw_isolated(
+                            d2d_rt,
+                            (56.0, 120.0),
+                            &wb_base,
+                            &[(u0, l0, &acc_base)],
+                        );
+                    }
+                }
+            })
+        }
+    }
+
     fn run_overlay_thread(
         mailbox: Arc<OverlayMailbox>,
         sync_source: SyncQueryFn,
@@ -573,16 +933,25 @@ mod win_coord {
             faults.set(f);
         }
 
+        let mut services = SharedRenderServices::new();
+        if let Some(art) = initial_state.pending_artwork.clone() {
+            services.artwork.submit(art);
+        }
+
         let mut backend = if !com_ok {
             fallback_reason = FallbackReason::HardwareAndWarpFailed;
             ActiveBackend::Classic(ClassicFallbackWindow::new())
         } else {
-            init_backend(
+            let b = init_backend(
                 initial_state.force_fallback,
                 mailbox.forced_by_env,
                 &mut faults,
                 &mut fallback_reason,
-            )
+            );
+            if matches!(b, ActiveBackend::Gpu(_)) {
+                services.bump_device_generation(false);
+            }
+            b
         };
 
         {
@@ -595,6 +964,7 @@ mod win_coord {
             } else {
                 PresentationState::Hidden
             };
+            services.publish_diagnostics(&mut d);
         }
 
         // Complete explicit startup handshake before entering event loop.
@@ -616,10 +986,18 @@ mod win_coord {
 
         let mut current = initial_state;
         let mut was_hidden = true;
+        let mut was_diag_surface = false;
 
         while !current.shutdown_requested {
             pump_win32_messages();
             let display_dirty = take_display_dirty_flag();
+            if display_dirty {
+                services.on_dpi_changed();
+            }
+
+            if let Some(art) = current.pending_artwork.take() {
+                services.artwork.submit(art);
+            }
 
             let fault_dirty = current.new_fault.is_some();
             if let Some(new_fault) = current.new_fault {
@@ -630,6 +1008,7 @@ mod win_coord {
             let wants_fallback = current.force_fallback;
             if wants_fallback && matches!(backend, ActiveBackend::Gpu(_)) {
                 backend.shutdown();
+                services.on_hidden_evict();
                 fallback_reason = if mailbox.forced_by_env {
                     FallbackReason::EnvironmentForced
                 } else {
@@ -641,6 +1020,7 @@ mod win_coord {
                     d.active_backend = backend.kind();
                     d.fallback_reason = fallback_reason;
                     d.presentation_state = PresentationState::Fallback;
+                    services.publish_diagnostics(&mut d);
                 }
             } else if !wants_fallback
                 && matches!(backend, ActiveBackend::Classic(_))
@@ -652,6 +1032,9 @@ mod win_coord {
             {
                 backend.shutdown();
                 backend = init_backend(false, false, &mut faults, &mut fallback_reason);
+                if matches!(backend, ActiveBackend::Gpu(_)) {
+                    services.bump_device_generation(true);
+                }
                 last_key = None;
             }
 
@@ -671,10 +1054,12 @@ mod win_coord {
                 if matches!(backend, ActiveBackend::Gpu(_)) {
                     if current.evict_immediately_on_hide {
                         backend.shutdown();
+                        services.on_hidden_evict();
                     } else if let Some(t_hide) = hidden_since {
                         let elapsed = t_hide.elapsed().as_millis() as u64;
                         if elapsed >= IDLE_EVICT_DELAY_MS {
                             backend.shutdown();
+                            services.on_hidden_evict();
                         } else {
                             wait_ms = (IDLE_EVICT_DELAY_MS - elapsed) as u32;
                         }
@@ -688,13 +1073,14 @@ mod win_coord {
                     d.presentation_state = PresentationState::Hidden;
                     d.fallback_reason = fallback_reason;
                     d.gpu_cache_bytes = match &backend {
-                        ActiveBackend::Gpu(g) => g.estimated_cache_bytes(),
+                        ActiveBackend::Gpu(g) => services.total_cache_bytes(g),
                         _ => 0,
                     };
                     d.swapchain_estimated_bytes = match &backend {
                         ActiveBackend::Gpu(g) => g.estimated_swapchain_bytes(),
                         _ => 0,
                     };
+                    services.publish_diagnostics(&mut d);
                 }
 
                 wait_for_wake_or_messages(mailbox.wake_event.handle(), wait_ms);
@@ -710,6 +1096,9 @@ mod win_coord {
                     &mut faults,
                     &mut fallback_reason,
                 );
+                if matches!(backend, ActiveBackend::Gpu(_)) {
+                    services.bump_device_generation(true);
+                }
                 last_key = None;
             }
             was_hidden = false;
@@ -717,6 +1106,8 @@ mod win_coord {
 
             // Acquire Resonance sync state briefly OUTSIDE all GPU/Win32 rendering calls.
             let eval = sync_source(crate::clock::monotonic_now_ns());
+            services.on_track_changed(eval.track_generation);
+
             let (maybe_content, key) = build_overlay_view(
                 eval.track_generation,
                 current.style,
@@ -725,22 +1116,40 @@ mod win_coord {
                 eval.frame.as_ref(),
             );
 
-            let Some(content) = maybe_content else {
+            let content_or_diag = maybe_content.or_else(|| {
+                current.diagnostic_surface_active.then_some(OverlayContent {
+                    header_tag: None,
+                    in_instrumental: false,
+                    previous: None,
+                    primary: None,
+                    secondary: None,
+                    next: None,
+                })
+            });
+
+            let Some(content) = content_or_diag else {
                 backend.hide();
                 last_key = Some(key);
                 {
                     let mut d = mailbox.diag.lock().unwrap();
                     d.is_visible = false;
                     d.presentation_state = PresentationState::Hidden;
+                    services.publish_diagnostics(&mut d);
                 }
-                let next_wait = compute_next_cue_delay_ms(&eval).unwrap_or(INFINITE);
+                let next_wait =
+                    compute_next_schedule_wait_ms(FrameScheduleMode::Discrete, &eval, false)
+                        .unwrap_or(INFINITE);
                 wait_for_wake_or_messages(mailbox.wake_event.handle(), next_wait);
                 current = mailbox.drain();
                 continue;
             };
 
+            let diag_toggled = current.diagnostic_surface_active != was_diag_surface;
+            was_diag_surface = current.diagnostic_surface_active;
+
             let need_present = display_dirty
                 || fault_dirty
+                || diag_toggled
                 || !backend.is_visible()
                 || last_key.as_ref() != Some(&key);
             if !need_present {
@@ -754,9 +1163,12 @@ mod win_coord {
                 if display_dirty {
                     d.dpi_change_count = d.dpi_change_count.saturating_add(1);
                 }
+                services.publish_diagnostics(&mut d);
                 drop(d);
 
-                let next_wait = compute_next_cue_delay_ms(&eval).unwrap_or(INFINITE);
+                let next_wait =
+                    compute_next_schedule_wait_ms(FrameScheduleMode::Discrete, &eval, false)
+                        .unwrap_or(INFINITE);
                 wait_for_wake_or_messages(mailbox.wake_event.handle(), next_wait);
                 current = mailbox.drain();
                 continue;
@@ -768,7 +1180,12 @@ mod win_coord {
 
             match &mut backend {
                 ActiveBackend::Gpu(gpu) => {
-                    match gpu.render_and_present_classic(&content, &mut faults, qpc_freq) {
+                    let outcome = if current.diagnostic_surface_active {
+                        services.render_diagnostic_surface(gpu, &eval, &mut faults, qpc_freq)
+                    } else {
+                        gpu.render_and_present_classic(&content, &mut faults, qpc_freq)
+                    };
+                    match outcome {
                         PresentOutcome::Presented {
                             cpu_render_us,
                             present_wait_us,
@@ -788,23 +1205,36 @@ mod win_coord {
                             if recovery_attempts <= MAX_HARDWARE_RECOVERY_ATTEMPTS {
                                 backend =
                                     init_backend(false, false, &mut faults, &mut fallback_reason);
-                                if let ActiveBackend::Gpu(retry_gpu) = &mut backend
-                                    && let PresentOutcome::Presented {
+                                if let ActiveBackend::Gpu(retry_gpu) = &mut backend {
+                                    services.bump_device_generation(true);
+                                    let retry_out = if current.diagnostic_surface_active {
+                                        services.render_diagnostic_surface(
+                                            retry_gpu,
+                                            &eval,
+                                            &mut faults,
+                                            qpc_freq,
+                                        )
+                                    } else {
+                                        retry_gpu.render_and_present_classic(
+                                            &content,
+                                            &mut faults,
+                                            qpc_freq,
+                                        )
+                                    };
+                                    if let PresentOutcome::Presented {
                                         cpu_render_us,
                                         present_wait_us,
-                                    } = retry_gpu.render_and_present_classic(
-                                        &content,
-                                        &mut faults,
-                                        qpc_freq,
-                                    )
-                                {
-                                    cpu_us = cpu_render_us;
-                                    present_us = present_wait_us;
-                                    presented_ok = true;
+                                    } = retry_out
+                                    {
+                                        cpu_us = cpu_render_us;
+                                        present_us = present_wait_us;
+                                        presented_ok = true;
+                                    }
                                 }
                             }
                             if !presented_ok {
                                 backend.shutdown();
+                                services.on_hidden_evict();
                                 fallback_reason = reason;
                                 let mut classic = ClassicFallbackWindow::new();
                                 if classic.render_and_present(&content) {
@@ -872,16 +1302,19 @@ mod win_coord {
                     d.avg_frame_interval_us = avg_us;
                 }
                 d.gpu_cache_bytes = match &backend {
-                    ActiveBackend::Gpu(g) => g.estimated_cache_bytes(),
+                    ActiveBackend::Gpu(g) => services.total_cache_bytes(g),
                     _ => 0,
                 };
                 d.swapchain_estimated_bytes = match &backend {
                     ActiveBackend::Gpu(g) => g.estimated_swapchain_bytes(),
                     _ => 0,
                 };
+                services.publish_diagnostics(&mut d);
             }
 
-            let next_wait = compute_next_cue_delay_ms(&eval).unwrap_or(INFINITE);
+            let next_wait =
+                compute_next_schedule_wait_ms(FrameScheduleMode::Discrete, &eval, false)
+                    .unwrap_or(INFINITE);
             wait_for_wake_or_messages(mailbox.wake_event.handle(), next_wait);
             current = mailbox.drain();
         }
@@ -980,6 +1413,29 @@ mod tests {
     use crate::sync::SyncEngine;
     use std::time::Duration;
 
+    // Serialize Win32/DirectX/DirectComposition coordinator tests so parallel test runners do not
+    // contend on swapchain/DComp creation under CI VM load.
+    #[cfg(windows)]
+    static COORD_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(windows)]
+    fn wait_diag<F>(
+        coord: &OverlayCoordinator,
+        timeout_ms: u64,
+        pred: F,
+    ) -> OverlayDiagnosticsSnapshot
+    where
+        F: Fn(&OverlayDiagnosticsSnapshot) -> bool,
+    {
+        let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let mut d = coord.diagnostics();
+        while !pred(&d) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            d = coord.diagnostics();
+        }
+        d
+    }
+
     fn make_sync_doc() -> Arc<LyricsDocument> {
         let mut doc = LyricsDocument {
             provider_id: "lastwave".to_string(),
@@ -1046,7 +1502,8 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn coordinator_thread_ownership_coalescing_gpu_and_clean_shutdown() {
+    fn coordinator_thread_ownership_coalescing_lifecycle_and_clean_shutdown() {
+        let _guard = COORD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let doc = make_sync_doc();
         let shared = Arc::new(Mutex::new((1u64, 1500u64, true, OverlaySourceState::Ready)));
         let shared_cb = shared.clone();
@@ -1090,35 +1547,41 @@ mod tests {
         assert_eq!(coord.diagnostics().hidden_wakeups, 0);
         assert!(!coord.is_visible());
 
-        // Enable and coalesce multiple rapid sync dirty signals.
+        // Enable and coalesce multiple rapid sync dirty signals (backend-independent wait).
         coord.mailbox().set_enabled(true);
         for _ in 0..10 {
             coord.mailbox().notify_sync_changed(1);
         }
-        std::thread::sleep(Duration::from_millis(80));
-        let diag_on = coord.diagnostics();
-        assert!(diag_on.is_visible);
-        assert!(diag_on.present_count >= 1);
+        let diag_on = wait_diag(&coord, 2000, |d| d.is_visible && d.present_count >= 1);
+        assert!(diag_on.is_visible, "diag_on={diag_on:?}");
+        assert!(diag_on.present_count >= 1, "diag_on={diag_on:?}");
         assert_eq!(diag_on.hwnd_owner_thread_id, diag0.overlay_thread_id);
         assert!(diag_on.is_click_through_verified);
         assert!(diag_on.is_capture_allowed);
         assert!(diag_on.mailbox_updates >= 11);
 
-        // Pause keeps static (no extra runaway presents).
+        // Advance to paused word cue so we observe the settled paused present deterministically.
         {
             let mut g = shared.lock().unwrap();
+            g.1 = 2200;
             g.2 = false;
         }
         coord.mailbox().notify_sync_changed(1);
-        std::thread::sleep(Duration::from_millis(40));
-        let p_paused = coord.diagnostics().present_count;
-        std::thread::sleep(Duration::from_millis(40));
-        assert_eq!(coord.diagnostics().present_count, p_paused);
+        let diag_paused = wait_diag(&coord, 2000, |d| d.present_count > diag_on.present_count);
+        assert!(
+            diag_paused.present_count > diag_on.present_count,
+            "diag_paused={diag_paused:?}"
+        );
+        // Once paused-static has presented, no extra runaway presents occur while parked.
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(coord.diagnostics().present_count, diag_paused.present_count);
 
-        // Toggle off hides promptly and rejects stale audio beat from previous generation.
+        // Toggle off hides promptly without fixed sleep assumptions.
         coord.mailbox().set_enabled(false);
-        std::thread::sleep(Duration::from_millis(30));
-        assert!(!coord.is_visible());
+        let diag_off = wait_diag(&coord, 2000, |d| {
+            !d.is_visible && d.presentation_state == PresentationState::Hidden
+        });
+        assert!(!diag_off.is_visible, "diag_off={diag_off:?}");
 
         coord.shutdown();
         assert!(!coord.is_visible());
@@ -1127,6 +1590,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn fault_injection_triggers_recovery_and_classic_fallback() {
+        let _guard = COORD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let doc = make_sync_doc();
         let doc_cb = doc.clone();
         let query_fn: SyncQueryFn = Arc::new(move |_now_ns| {
@@ -1147,28 +1611,36 @@ mod tests {
 
         let mut coord = OverlayCoordinator::start(query_fn).expect("start");
         coord.mailbox().set_enabled(true);
-        std::thread::sleep(Duration::from_millis(60));
+        let d0 = wait_diag(&coord, 2000, |d| d.is_visible && d.present_count >= 1);
+        assert!(d0.is_visible && d0.present_count >= 1, "d0={d0:?}");
 
-        // 1. One-shot DeviceRemoved triggers recovery without killing overlay.
-        coord
-            .mailbox()
-            .inject_fault(GpuFaultInjection::ForceDeviceRemovedOnce);
-        coord.mailbox().notify_sync_changed(10);
-        std::thread::sleep(Duration::from_millis(80));
-        let d1 = coord.diagnostics();
-        assert!(d1.device_recovery_attempts >= 1);
-        assert!(d1.is_visible);
-
-        // 2. Forced Classic fallback cleanly switches backend & reports reason.
-        coord.mailbox().set_force_fallback(true);
-        let deadline = std::time::Instant::now() + Duration::from_millis(500);
-        let mut d2 = coord.diagnostics();
-        while std::time::Instant::now() < deadline
-            && (d2.active_backend != RendererBackendKind::ClassicFallback || !d2.is_visible)
-        {
-            std::thread::sleep(Duration::from_millis(15));
-            d2 = coord.diagnostics();
+        if matches!(
+            d0.active_backend,
+            RendererBackendKind::GpuHardwareDComp | RendererBackendKind::GpuWarpDComp
+        ) {
+            // 1. One-shot DeviceRemoved triggers recovery without killing overlay.
+            coord
+                .mailbox()
+                .inject_fault(GpuFaultInjection::ForceDeviceRemovedOnce);
+            coord.mailbox().notify_sync_changed(10);
+            let d1 = wait_diag(&coord, 2000, |d| {
+                d.device_recovery_attempts >= 1 && d.is_visible
+            });
+            assert!(d1.device_recovery_attempts >= 1, "d1={d1:?}");
+            assert!(d1.is_visible, "d1={d1:?}");
+        } else {
+            // Explicit host-capability reporting when GPU/DirectComposition is unavailable (e.g. headless CI).
+            eprintln!(
+                "Note: GPU DirectComposition unavailable at startup (reason={:?}); skipping DXGI DeviceRemoved recovery assertion.",
+                d0.fallback_reason
+            );
         }
+
+        // 2. Forced Classic fallback cleanly switches or retains ClassicFallback while remaining visible.
+        coord.mailbox().set_force_fallback(true);
+        let d2 = wait_diag(&coord, 2000, |d| {
+            d.active_backend == RendererBackendKind::ClassicFallback && d.is_visible
+        });
         assert_eq!(
             d2.active_backend,
             RendererBackendKind::ClassicFallback,
@@ -1181,7 +1653,87 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn gpu_backend_degrades_hardware_to_warp_to_classic_fallback() {
+        let _guard = COORD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let doc = make_sync_doc();
+        let doc_cb = doc.clone();
+        let query_fn: SyncQueryFn = Arc::new(move |_now_ns| {
+            let mut eng = SyncEngine::new();
+            eng.set_document(Some(doc_cb.clone()));
+            let frame = eng.query(2200);
+            SyncEvalResult {
+                track_generation: 11,
+                source_state: OverlaySourceState::Ready,
+                is_advancing: false,
+                effective_position_ms: 2200,
+                playback_rate: 1.0,
+                doc: Some(doc_cb.clone()),
+                frame: Some(frame),
+                audio_beat: AudioBeatSnapshot::default(),
+            }
+        });
+
+        let mut coord = OverlayCoordinator::start(query_fn).expect("start");
+        coord.mailbox().set_enabled(true);
+        let d0 = wait_diag(&coord, 2000, |d| d.is_visible && d.present_count >= 1);
+        assert!(d0.is_visible && d0.present_count >= 1, "d0={d0:?}");
+
+        if d0.active_backend == RendererBackendKind::GpuHardwareDComp {
+            // Cycle via forced Classic -> inject ForceHardwareFail -> restore: must select WARP or ClassicFallback.
+            coord.mailbox().set_force_fallback(true);
+            let _ = wait_diag(&coord, 2000, |d| {
+                d.active_backend == RendererBackendKind::ClassicFallback
+            });
+            coord
+                .mailbox()
+                .inject_fault(GpuFaultInjection::ForceHardwareFail);
+            coord.mailbox().set_force_fallback(false);
+            let d_warp = wait_diag(&coord, 2000, |d| {
+                d.is_visible
+                    && !d.force_classic_fallback
+                    && d.active_backend != RendererBackendKind::GpuHardwareDComp
+            });
+            assert!(
+                matches!(
+                    d_warp.active_backend,
+                    RendererBackendKind::GpuWarpDComp | RendererBackendKind::ClassicFallback
+                ),
+                "d_warp={d_warp:?}"
+            );
+        }
+
+        if matches!(
+            d0.active_backend,
+            RendererBackendKind::GpuHardwareDComp | RendererBackendKind::GpuWarpDComp
+        ) {
+            // Cycle via forced Classic -> inject ForceDCompFail -> restore: must fall back cleanly to Classic.
+            coord.mailbox().set_force_fallback(true);
+            let _ = wait_diag(&coord, 2000, |d| {
+                d.active_backend == RendererBackendKind::ClassicFallback
+            });
+            coord
+                .mailbox()
+                .inject_fault(GpuFaultInjection::ForceDCompFail);
+            coord.mailbox().set_force_fallback(false);
+            let d_fb = wait_diag(&coord, 2000, |d| {
+                d.is_visible && d.active_backend == RendererBackendKind::ClassicFallback
+            });
+            assert_eq!(d_fb.active_backend, RendererBackendKind::ClassicFallback);
+            assert!(d_fb.is_visible, "d_fb={d_fb:?}");
+        } else {
+            eprintln!(
+                "Note: GPU DirectComposition unavailable on this host (reason={:?}); host started directly in ClassicFallback.",
+                d0.fallback_reason
+            );
+        }
+
+        coord.shutdown();
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn rapid_toggle_and_immediate_shutdown_never_deadlock() {
+        let _guard = COORD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let query_fn: SyncQueryFn = Arc::new(|_| SyncEvalResult::default());
         for _ in 0..4 {
             let mut coord = OverlayCoordinator::start(query_fn.clone()).expect("start");
@@ -1190,5 +1742,117 @@ mod tests {
             coord.mailbox().set_enabled(true);
             coord.shutdown();
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stage2_diagnostic_surface_50_track_churn_device_loss_and_eviction() {
+        let _guard = COORD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::gpu_resources::{ArtworkPixelFormat, ArtworkSubmission};
+        let doc = make_sync_doc();
+        let active_gen = Arc::new(Mutex::new(1u64));
+        let gen_cb = active_gen.clone();
+        let doc_cb = doc.clone();
+
+        let query_fn: SyncQueryFn = Arc::new(move |_now_ns| {
+            let g = *gen_cb.lock().unwrap();
+            let mut eng = SyncEngine::new();
+            eng.set_document(Some(doc_cb.clone()));
+            let frame = eng.query(2200);
+            SyncEvalResult {
+                track_generation: g,
+                source_state: OverlaySourceState::Ready,
+                is_advancing: false,
+                effective_position_ms: 2200,
+                playback_rate: 1.0,
+                doc: Some(doc_cb.clone()),
+                frame: Some(frame),
+                audio_beat: AudioBeatSnapshot::default(),
+            }
+        });
+
+        let mut coord = OverlayCoordinator::start(query_fn).expect("start");
+        coord.mailbox().set_diagnostic_surface_active(true);
+        coord.mailbox().set_evict_immediately_on_hide(true);
+        coord.mailbox().set_enabled(true);
+
+        // Exercise 50 consecutive track-generation transitions + HD artwork handoff.
+        let hd_art = vec![180u8; 640 * 640 * 4];
+        for g in 1..=50u64 {
+            *active_gen.lock().unwrap() = g;
+            coord.mailbox().submit_artwork(ArtworkSubmission {
+                track_generation: g,
+                source_width: 640,
+                source_height: 640,
+                decoded_width: 640,
+                decoded_height: 640,
+                format: ArtworkPixelFormat::PremulBgra8,
+                hot_rgba: [0.3, 0.7, 1.0, 1.0],
+                deep_rgba: [0.05, 0.08, 0.14, 1.0],
+                pixels: Some(hd_art.clone()),
+            });
+            coord.mailbox().notify_sync_changed(g);
+        }
+
+        let mut d = wait_diag(&coord, 2000, |d| {
+            if matches!(
+                d.active_backend,
+                RendererBackendKind::GpuHardwareDComp | RendererBackendKind::GpuWarpDComp
+            ) {
+                d.sprite_atlas_bytes > 0 && d.word_glow_cache_bytes > 0 && d.artwork_width == 640
+            } else {
+                d.is_visible && d.present_count >= 1
+            }
+        });
+
+        if matches!(
+            d.active_backend,
+            RendererBackendKind::GpuHardwareDComp | RendererBackendKind::GpuWarpDComp
+        ) {
+            assert!(d.sprite_atlas_bytes > 0, "diag={d:?}");
+            assert!(d.word_glow_cache_bytes <= 8 * 1024 * 1024);
+            assert!(d.settled_card_cache_bytes <= 16 * 1024 * 1024);
+            assert_eq!(d.artwork_width, 640);
+            assert_eq!(d.artwork_height, 640);
+            assert!(d.text_cache_entries >= 1);
+
+            // Device loss reconstructs caches and bumps device_generation + resource_reconstructions.
+            let prev_dev_gen = d.device_generation;
+            coord
+                .mailbox()
+                .inject_fault(GpuFaultInjection::ForceDeviceRemovedOnce);
+            d = wait_diag(&coord, 2000, |cur| {
+                cur.device_generation > prev_dev_gen && cur.resource_reconstructions >= 1
+            });
+            assert!(d.device_generation > prev_dev_gen, "diag={d:?}");
+            assert!(d.resource_reconstructions >= 1, "diag={d:?}");
+
+            // Disable overlay with immediate eviction -> clears GPU allocations cleanly.
+            coord.mailbox().set_enabled(false);
+            d = wait_diag(&coord, 2000, |cur| {
+                cur.hidden_evictions >= 1 && cur.sprite_atlas_bytes == 0
+            });
+            assert!(d.hidden_evictions >= 1, "diag={d:?}");
+            assert_eq!(d.sprite_atlas_bytes, 0);
+        } else {
+            eprintln!(
+                "Note: GPU DirectComposition unavailable on this host (reason={:?}); skipping GPU diagnostic cache/recovery assertions.",
+                d.fallback_reason
+            );
+            assert!(d.is_visible && d.present_count >= 1, "diag={d:?}");
+            coord.mailbox().set_enabled(false);
+            let d_off = wait_diag(&coord, 2000, |cur| !cur.is_visible);
+            assert!(!d_off.is_visible);
+        }
+
+        assert_eq!(
+            compute_next_schedule_wait_ms(
+                FrameScheduleMode::ContinuousAnimated,
+                &SyncEvalResult::default(),
+                true
+            ),
+            Some(0)
+        );
+        coord.shutdown();
     }
 }
