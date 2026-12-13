@@ -333,10 +333,14 @@ void MediaCardWindow::ShowContextMenu()
     AppendMenuW(hMenu, MF_STRING, ID_TRAY_TOGGLE_HALO, toggleLabel.c_str());
     SetMenuDefaultItem(hMenu, ID_TRAY_TOGGLE_HALO, FALSE); // Bold primary entry
 
-    // Dynamic Show/Hide Plasma Lighting label
+    // Dynamic Show/Hide Plasma Lighting & Lyrics labels
     bool isPlasmaActive = m_plasmaVisibleChecker ? m_plasmaVisibleChecker() : false;
     std::wstring plasmaLabel = isPlasmaActive ? L"Hide Plasma Lighting" : L"Show Plasma Lighting";
     AppendMenuW(hMenu, MF_STRING, ID_TRAY_TOGGLE_PLASMA, plasmaLabel.c_str());
+
+    bool isLyricsActive = m_lyricsVisibleChecker ? m_lyricsVisibleChecker() : false;
+    std::wstring lyricsLabel = isLyricsActive ? L"Hide Lyrics" : L"Show Lyrics";
+    AppendMenuW(hMenu, MF_STRING, ID_TRAY_TOGGLE_LYRICS, lyricsLabel.c_str());
 
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
 
@@ -374,7 +378,7 @@ void MediaCardWindow::ShowContextMenu()
 
     // Settings
     AppendMenuW(hMenu, MF_STRING, ID_TRAY_SETTINGS, L"Settings");
-    AppendMenuW(hMenu, MF_STRING, ID_TRAY_LIGHTING_STUDIO, L"Lighting Studio");
+    AppendMenuW(hMenu, MF_STRING, ID_TRAY_LIGHTING_STUDIO, L"Halo Studio");
 
     // Start with Windows (checkable)
     bool isAutoStart = IsStartupEnabled();
@@ -911,6 +915,13 @@ LRESULT MediaCardWindow::HandleMessage(HWND hWnd, UINT uMsg, WPARAM wParam, LPAR
             if (m_onTogglePlasma)
             {
                 m_onTogglePlasma();
+            }
+            return 0;
+
+        case ID_TRAY_TOGGLE_LYRICS:
+            if (m_onToggleLyrics)
+            {
+                m_onToggleLyrics();
             }
             return 0;
 
