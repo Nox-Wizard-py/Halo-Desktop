@@ -14,6 +14,7 @@
 #include "platform/Window.hpp"
 #include "settings/LightingSettings.hpp"
 #include "media/MediaSessionWatcher.hpp"
+#include "bridge/HaloBridge.hpp"
 #include "render/BackdropSampler.hpp"
 #include "audio/MusicSyncClock.hpp"
 
@@ -1708,6 +1709,180 @@ void TestMediaCardArtworkGeometryAndClipping()
     std::cout << "  -> PASSED: Media Card Artwork Rounded Geometry, Antialiasing & Layer Alignment fully verified.\n\n";
 }
 
+void TestRustBridgeInteroperability()
+{
+    std::cout << "[Test 19] Phase 2A Nexus: C++20 <-> Rust Static ABI & Snapshot Interoperability...\n";
+
+    // 1. ABI version compatibility & mismatch guard
+    uint32_t abiVer = lumn::bridge::HaloBridge::QueryAbiVersion();
+    if (abiVer != HALO_BRIDGE_ABI_VERSION) std::abort();
+    if (halo_bridge_init((HALO_BRIDGE_ABI_VERSION_MAJOR + 1u) << 16) != HALO_BRIDGE_ERR_ABI_MISMATCH) std::abort();
+    if (halo_bridge_is_initialized() != 0) std::abort();
+
+    // 2. Repeated initialization and shutdown lifecycle
+    lumn::bridge::HaloBridge bridge;
+    if (!bridge.Initialize() || !bridge.IsInitialized()) std::abort();
+    if (!bridge.Initialize()) std::abort(); // Idempotent init
+    HaloBridgeDiagnostics diag{};
+    if (!bridge.GetDiagnostics(diag) || diag.initialized != 1) std::abort();
+    uint64_t epoch1 = diag.init_epoch;
+    bridge.Shutdown();
+    if (bridge.IsInitialized()) std::abort();
+    bridge.Shutdown(); // Idempotent shutdown
+    if (!bridge.Initialize() || !bridge.GetDiagnostics(diag)) std::abort();
+    if (diag.init_epoch <= epoch1) std::abort();
+
+    // 3. Unicode / Multilingual UTF-8 snapshot transfer & diagnostic readout
+    lumn::bridge::PlaybackSnapshotInput unicodeSnap;
+    unicodeSnap.sourceApp = L"Spotify.exe";
+    unicodeSnap.title = L"夜に駆ける (Racing into the Night) ♪ — Café — Привет";
+    unicodeSnap.artist = L"YOASOBI • 幾田りら";
+    unicodeSnap.album = L"THE BOOK — 東京";
+    unicodeSnap.isPlaying = true;
+    unicodeSnap.hasSession = true;
+    unicodeSnap.canSeek = true;
+    unicodeSnap.trackGeneration = 7;
+    unicodeSnap.position100ns = 420000000LL;  // 42.0s
+    unicodeSnap.duration100ns = 2590000000LL; // 259.0s
+    unicodeSnap.playbackRate = 1.0;
+
+    if (bridge.SubmitSnapshot(unicodeSnap, HALO_EVENT_SESSION_CHANGED | HALO_EVENT_TRACK_CHANGED, 1) != HALO_BRIDGE_OK)
+        std::abort();
+
+    std::string outSession, outTitle, outArtist, outAlbum;
+    if (!bridge.CopyMetadataUtf8(outSession, outTitle, outArtist, outAlbum)) std::abort();
+    if (outSession != "Spotify.exe") std::abort();
+    if (outTitle.find("Racing into the Night") == std::string::npos || outTitle.size() <= 40) std::abort();
+    if (outArtist.find("YOASOBI") == std::string::npos || outAlbum.find("THE BOOK") == std::string::npos) std::abort();
+
+    // 4. Play/Pause transition, seek discontinuity, session change & empty/unavailable metadata
+    unicodeSnap.isPlaying = false;
+    unicodeSnap.position100ns = 1200000000LL; // Seeked to 120.0s while pausing
+    if (bridge.SubmitSnapshot(unicodeSnap, HALO_EVENT_PLAY_STATE_CHANGED | HALO_EVENT_SEEK_DISCONTINUITY, 2) != HALO_BRIDGE_OK)
+        std::abort();
+
+    lumn::bridge::PlaybackSnapshotInput clearedSnap;
+    clearedSnap.hasSession = false;
+    clearedSnap.trackGeneration = 8;
+    clearedSnap.duration100ns = -1; // Unavailable when cleared
+    clearedSnap.playbackRate = 0.0;
+    if (bridge.SubmitSnapshot(clearedSnap, HALO_EVENT_SESSION_CLEARED | HALO_EVENT_SESSION_CHANGED, 3) != HALO_BRIDGE_OK)
+        std::abort();
+
+    if (!bridge.GetDiagnostics(diag)) std::abort();
+    if (diag.snapshots_accepted != 3 || diag.track_change_count != 1 ||
+        diag.session_change_count < 2 || diag.seek_discontinuity_count != 1 ||
+        diag.playback_status != HALO_PLAYBACK_CLOSED ||
+        (diag.validity_flags & HALO_VALID_DURATION) != 0 ||
+        (diag.validity_flags & HALO_VALID_TITLE) != 0)
+    {
+        std::abort();
+    }
+
+    // 5. Stale / out-of-order snapshot rejection
+    if (bridge.SubmitSnapshot(unicodeSnap, HALO_EVENT_POSITION_UPDATE, 2) != HALO_BRIDGE_ERR_STALE_SNAPSHOT)
+        std::abort();
+    if (bridge.SubmitSnapshot(unicodeSnap, HALO_EVENT_POSITION_UPDATE, 3) != HALO_BRIDGE_ERR_STALE_SNAPSHOT)
+        std::abort();
+
+    // 6. Raw ABI invalid-input guards (null pointers, bad size, invalid UTF-8)
+    if (halo_bridge_submit_snapshot(nullptr) != HALO_BRIDGE_ERR_NULL_POINTER) std::abort();
+    if (halo_bridge_get_diagnostics(nullptr) != HALO_BRIDGE_ERR_NULL_POINTER) std::abort();
+
+    HaloPlaybackSnapshot badSize{};
+    badSize.struct_size = 8;
+    if (bridge.SubmitRawSnapshot(badSize) != HALO_BRIDGE_ERR_INVALID_ARGUMENT) std::abort();
+
+    const uint8_t invalidUtf8[3] = { 0xFF, 0xFE, 0x80 };
+    HaloPlaybackSnapshot badUtf8{};
+    badUtf8.struct_size = sizeof(HaloPlaybackSnapshot);
+    badUtf8.validity_flags = HALO_VALID_TITLE | HALO_VALID_STATUS;
+    badUtf8.playback_status = HALO_PLAYBACK_PLAYING;
+    badUtf8.snapshot_seq = 100;
+    badUtf8.title = HaloUtf8Slice{ invalidUtf8, sizeof(invalidUtf8) };
+    if (bridge.SubmitRawSnapshot(badUtf8) != HALO_BRIDGE_ERR_INVALID_UTF8) std::abort();
+
+    // 7. Concurrent access across C++ threads
+    bridge.Shutdown();
+    if (!bridge.Initialize()) std::abort();
+    std::atomic<bool> threadFailed{ false };
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t)
+    {
+        workers.emplace_back([&, t]() {
+            lumn::bridge::PlaybackSnapshotInput localSnap;
+            localSnap.sourceApp = L"chrome.exe";
+            localSnap.title = L"Concurrent Track " + std::to_wstring(t);
+            localSnap.artist = L"Thread Artist";
+            localSnap.hasSession = true;
+            localSnap.isPlaying = true;
+            localSnap.duration100ns = 100000000LL;
+            for (int iter = 0; iter < 100; ++iter)
+            {
+                HaloBridgeStatus st = bridge.SubmitSnapshot(localSnap, HALO_EVENT_POSITION_UPDATE);
+                if (st != HALO_BRIDGE_OK && st != HALO_BRIDGE_ERR_STALE_SNAPSHOT)
+                {
+                    threadFailed.store(true);
+                }
+                HaloBridgeDiagnostics localDiag{};
+                if (!bridge.GetDiagnostics(localDiag))
+                {
+                    threadFailed.store(true);
+                }
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+    if (threadFailed.load()) std::abort();
+
+    // 8. Steady-state FFI throughput microbenchmark (10,000 snapshots)
+    lumn::bridge::PlaybackSnapshotInput benchSnap;
+    benchSnap.sourceApp = L"Spotify.exe";
+    benchSnap.title = L"Benchmark Title";
+    benchSnap.artist = L"Benchmark Artist";
+    benchSnap.album = L"Benchmark Album";
+    benchSnap.hasSession = true;
+    benchSnap.isPlaying = true;
+    benchSnap.duration100ns = 2400000000LL;
+    auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 10000; ++i)
+    {
+        benchSnap.position100ns = static_cast<int64_t>(i) * 100000LL;
+        if (bridge.SubmitSnapshot(benchSnap, HALO_EVENT_POSITION_UPDATE) != HALO_BRIDGE_OK) std::abort();
+    }
+    auto t1 = std::chrono::steady_clock::now();
+    double elapsedMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    double usPerCall = (elapsedMs * 1000.0) / 10000.0;
+    std::cout << "  -> FFI Benchmark: 10,000 snapshots in " << elapsedMs << " ms (" << usPerCall << " us/snapshot)\n";
+
+    // 9. Event-driven MediaSessionWatcher callback lifecycle smoke check
+    auto watcher = std::make_shared<lumn::media::MediaSessionWatcher>();
+    watcher->SetOnStateChanged([&bridge](const lumn::media::PlaybackStateSnapshot& s, uint32_t flags) {
+        lumn::bridge::PlaybackSnapshotInput in;
+        in.sourceApp = s.sourceApp;
+        in.title = s.title;
+        in.artist = s.artist;
+        in.album = s.album;
+        in.isPlaying = s.isPlaying;
+        in.hasSession = s.hasSession;
+        in.canSeek = s.canSeek;
+        in.trackGeneration = s.generation;
+        in.position100ns = s.position100ns;
+        in.duration100ns = s.duration100ns;
+        in.playbackRate = s.playbackRate;
+        in.lastUpdatedTime = s.lastUpdatedTime;
+        bridge.SubmitSnapshot(in, flags);
+    });
+    watcher->Start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    watcher->Stop();
+
+    bridge.Shutdown();
+    if (bridge.IsInitialized()) std::abort();
+
+    std::cout << "  -> PASSED: C++20 <-> Rust ABI version, lifecycle, UTF-8, validation, concurrency & watcher bridge verified.\n\n";
+}
+
 int main()
 {
     std::cout << std::unitbuf;
@@ -1749,6 +1924,7 @@ int main()
     TestBackgroundStartupMode();
     TestPerceptualVisibilityPaletteExtractor();
     TestMediaCardArtworkGeometryAndClipping();
+    TestRustBridgeInteroperability();
 
     std::cout << "ALL AUTOMATED VERIFICATION TESTS PASSED SUCCESSFULLY!\n";
     return 0;
