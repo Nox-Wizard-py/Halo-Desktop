@@ -1,23 +1,42 @@
 //! Halo Desktop C ABI FFI bridge (`halo-bridge`).
 //!
-//! Phase 2A — Nexus: Provides an explicitly versioned, panic-contained, thread-safe
-//! interoperability boundary between the C++20 host application and future Rust subsystems.
+//! Phase 2A — Nexus + Phase 2B — Resonance:
+//! Provides an explicitly versioned, panic-contained, thread-safe C ABI boundary between the
+//! C++20 host application and the native Rust `halo-lyrics` retrieval, clock, and sync engine.
 
 use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use halo_lyrics::cache::LyricsCache;
+use halo_lyrics::clock::{
+    ClockConfidence, ClockPlaybackStatus, PlaybackClock, PlaybackObservation, monotonic_now_ns,
+};
+use halo_lyrics::matching::TrackQuery;
+use halo_lyrics::model::LyricsDocument;
+use halo_lyrics::parser::{parse_lrc, parse_plain_text, parse_ttml};
+use halo_lyrics::provider::adapters::LastWaveProvider;
+use halo_lyrics::provider::orchestrator::{
+    FetchEvent, LyricsOrchestrator, OrchestratorConfig, OrchestratorStats, RequestOutcome,
+};
+use halo_lyrics::provider::{build_default_http_client, default_providers};
+use halo_lyrics::sync::SyncEngine;
+use tokio::sync::watch;
 
 /// ABI major version (incremented on breaking layout or signature changes).
 pub const HALO_BRIDGE_ABI_VERSION_MAJOR: u32 = 1;
 /// ABI minor version (incremented on backwards-compatible additions).
-pub const HALO_BRIDGE_ABI_VERSION_MINOR: u32 = 0;
+pub const HALO_BRIDGE_ABI_VERSION_MINOR: u32 = 1;
 /// Packed ABI version: `(MAJOR << 16) | MINOR`.
 pub const HALO_BRIDGE_ABI_VERSION: u32 =
     (HALO_BRIDGE_ABI_VERSION_MAJOR << 16) | HALO_BRIDGE_ABI_VERSION_MINOR;
 
-/// Upper bound on borrowed UTF-8 strings accepted across FFI (64 KiB) to guard against invalid lengths.
+/// Upper bound on borrowed UTF-8 strings accepted across FFI (64 KiB; 2 MiB for synthetic fixtures).
 const MAX_FFI_STRING_BYTES: usize = 64 * 1024;
+const MAX_SYNTHETIC_BYTES: usize = 2 * 1024 * 1024;
 /// Upper sanity bound on playback rate.
 const MAX_PLAYBACK_RATE: f64 = 16.0;
 
@@ -60,6 +79,32 @@ impl HaloPlaybackStatus {
             _ => None,
         }
     }
+
+    fn to_clock_status(self) -> ClockPlaybackStatus {
+        match self {
+            Self::Unknown => ClockPlaybackStatus::Unknown,
+            Self::Closed => ClockPlaybackStatus::Closed,
+            Self::Opened => ClockPlaybackStatus::Opened,
+            Self::Changing => ClockPlaybackStatus::Changing,
+            Self::Stopped => ClockPlaybackStatus::Stopped,
+            Self::Playing => ClockPlaybackStatus::Playing,
+            Self::Paused => ClockPlaybackStatus::Paused,
+        }
+    }
+}
+
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HaloLyricsStatus {
+    #[default]
+    Idle = 0,
+    Loading = 1,
+    Ready = 2,
+    Instrumental = 3,
+    NotFound = 4,
+    OfflineMiss = 5,
+    Cancelled = 6,
+    Error = 7,
 }
 
 pub const HALO_VALID_SESSION_ID: u32 = 1 << 0;
@@ -177,6 +222,81 @@ impl HaloBridgeDiagnostics {
     }
 }
 
+/// Fixed-size Phase 2B clock + lyrics synchronization state readout (160 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct HaloLyricsState {
+    pub struct_size: u32,
+    pub lyrics_status: i32,
+    pub sync_quality: i32,
+    pub timing_provenance: i32,
+    pub clock_confidence: i32,
+    pub reconcile_mode: i32,
+    pub is_advancing: u8,
+    pub in_instrumental: u8,
+    pub cache_hit: u8,
+    pub offline_mode: u8,
+    pub match_confidence: f32,
+    pub primary_line_progress: f32,
+    pub active_token_progress: f32,
+    pub primary_line_index: i32,
+    pub previous_line_index: i32,
+    pub next_line_index: i32,
+    pub active_token_index: i32,
+    pub line_count: u32,
+    pub active_line_count: u32,
+    pub track_generation: u64,
+    pub estimated_position_ms: u64,
+    pub effective_position_ms: u64,
+    pub authoritative_position_ms: u64,
+    pub snapshot_age_ms: u64,
+    pub clock_correction_ms: i64,
+    pub global_offset_ms: i64,
+    pub requests_started: u64,
+    pub requests_cancelled: u64,
+    pub stale_results_discarded: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+}
+
+impl HaloLyricsState {
+    fn empty() -> Self {
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            lyrics_status: HaloLyricsStatus::Idle as i32,
+            sync_quality: 0,
+            timing_provenance: 0,
+            clock_confidence: ClockConfidence::Unavailable as i32,
+            reconcile_mode: 0,
+            is_advancing: 0,
+            in_instrumental: 0,
+            cache_hit: 0,
+            offline_mode: 0,
+            match_confidence: 0.0,
+            primary_line_progress: 0.0,
+            active_token_progress: 0.0,
+            primary_line_index: -1,
+            previous_line_index: -1,
+            next_line_index: -1,
+            active_token_index: -1,
+            line_count: 0,
+            active_line_count: 0,
+            track_generation: 0,
+            estimated_position_ms: 0,
+            effective_position_ms: 0,
+            authoritative_position_ms: 0,
+            snapshot_age_ms: 0,
+            clock_correction_ms: 0,
+            global_offset_ms: 0,
+            requests_started: 0,
+            requests_cancelled: 0,
+            stale_results_discarded: 0,
+            cache_hits: 0,
+            cache_misses: 0,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct StoredSnapshot {
     validity_flags: u32,
@@ -216,7 +336,149 @@ impl StoredSnapshot {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone)]
+struct PendingLookup {
+    generation: u64,
+    query: TrackQuery,
+    offline_mode: bool,
+}
+
+struct WorkerHandle {
+    lookup_tx: watch::Sender<Option<PendingLookup>>,
+    shutdown_tx: watch::Sender<bool>,
+    join_handle: Option<JoinHandle<()>>,
+}
+
+impl WorkerHandle {
+    fn spawn(
+        init_epoch: u64,
+        active_generation: Arc<AtomicU64>,
+        stats: Arc<OrchestratorStats>,
+    ) -> Self {
+        let (lookup_tx, mut lookup_rx) = watch::channel::<Option<PendingLookup>>(None);
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        let join_handle = thread::Builder::new()
+            .name("halo-lyrics-worker".to_owned())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+
+                rt.block_on(async move {
+                    let mut orchestrator: Option<LyricsOrchestrator> = None;
+
+                    loop {
+                        // Coalesced single-slot watch: shutdown always wins immediately (`biased;`).
+                        tokio::select! {
+                            biased;
+                            _ = shutdown_rx.changed(), if *shutdown_rx.borrow() => {
+                                break;
+                            }
+                            res = lookup_rx.changed() => {
+                                if res.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+
+                        let Some(pending) = lookup_rx.borrow_and_update().clone() else {
+                            continue;
+                        };
+                        if active_generation.load(Ordering::Acquire) != pending.generation {
+                            stats.requests_cancelled.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+
+                        let orch = orchestrator.get_or_insert_with(|| {
+                            let cache = match LyricsCache::default_persistent_path() {
+                                Some(path) => Arc::new(LyricsCache::open(path)),
+                                None => Arc::new(LyricsCache::memory_only()),
+                            };
+                            let providers = build_default_http_client(Duration::from_secs(6))
+                                .map(default_providers)
+                                .unwrap_or_default();
+                            LyricsOrchestrator::new(providers, cache, OrchestratorConfig::default())
+                        });
+
+                        let (req_cancel_tx, req_cancel_rx) = watch::channel(false);
+                        let orch_ref: &LyricsOrchestrator = orch;
+                        let active_clone = active_generation.clone();
+                        let mut shut_clone = shutdown_rx.clone();
+                        let mut lookup_interrupt = lookup_rx.clone();
+
+                        tokio::pin! {
+                            let resolve_fut = orch_ref.resolve_for_generation(
+                                pending.query,
+                                pending.generation,
+                                active_clone,
+                                req_cancel_rx,
+                                pending.offline_mode,
+                                false,
+                                |ev| apply_fetch_event(init_epoch, ev),
+                            );
+                        }
+
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = shut_clone.changed(), if *shut_clone.borrow() => {
+                                    let _ = req_cancel_tx.send(true);
+                                    break;
+                                }
+                                _ = &mut resolve_fut => break,
+                                changed = lookup_interrupt.changed() => {
+                                    if changed.is_ok() {
+                                        let _ = req_cancel_tx.send(true);
+                                    }
+                                }
+                            }
+                        }
+
+                        stats.requests_started.store(
+                            orch_ref.stats().requests_started.load(Ordering::Relaxed),
+                            Ordering::Relaxed,
+                        );
+                        stats.requests_cancelled.store(
+                            orch_ref.stats().requests_cancelled.load(Ordering::Relaxed),
+                            Ordering::Relaxed,
+                        );
+                        stats.stale_results_discarded.store(
+                            orch_ref
+                                .stats()
+                                .stale_results_discarded
+                                .load(Ordering::Relaxed),
+                            Ordering::Relaxed,
+                        );
+                        stats.cache_hits_memory.store(
+                            orch_ref.stats().cache_hits_memory.load(Ordering::Relaxed)
+                                + orch_ref.stats().cache_hits_disk.load(Ordering::Relaxed),
+                            Ordering::Relaxed,
+                        );
+                        stats.cache_misses.store(
+                            orch_ref.stats().cache_misses.load(Ordering::Relaxed),
+                            Ordering::Relaxed,
+                        );
+                    }
+                });
+            })
+            .ok();
+
+        Self {
+            lookup_tx,
+            shutdown_tx,
+            join_handle,
+        }
+    }
+}
+
 struct BridgeState {
     init_epoch: u64,
     has_snapshot: bool,
@@ -226,11 +488,23 @@ struct BridgeState {
     track_change_count: u64,
     session_change_count: u64,
     seek_discontinuity_count: u64,
+    offline_mode: bool,
+    lyrics_status: HaloLyricsStatus,
+    cache_hit: bool,
+    active_generation: Arc<AtomicU64>,
+    document_generation: u64,
     latest: StoredSnapshot,
+    clock: PlaybackClock,
+    sync_engine: SyncEngine,
+    stats: Arc<OrchestratorStats>,
+    worker: Option<WorkerHandle>,
 }
 
 impl BridgeState {
     fn new(init_epoch: u64) -> Self {
+        let active_generation = Arc::new(AtomicU64::new(0));
+        let stats = Arc::new(OrchestratorStats::default());
+        let worker = WorkerHandle::spawn(init_epoch, active_generation.clone(), stats.clone());
         Self {
             init_epoch,
             has_snapshot: false,
@@ -240,13 +514,107 @@ impl BridgeState {
             track_change_count: 0,
             session_change_count: 0,
             seek_discontinuity_count: 0,
+            offline_mode: false,
+            lyrics_status: HaloLyricsStatus::Idle,
+            cache_hit: false,
+            active_generation,
+            document_generation: 0,
             latest: StoredSnapshot::new(),
+            clock: PlaybackClock::new(),
+            sync_engine: SyncEngine::new(),
+            stats,
+            worker: Some(worker),
         }
     }
 }
 
 static INIT_EPOCH_COUNTER: AtomicU64 = AtomicU64::new(0);
 static BRIDGE_STATE: Mutex<Option<BridgeState>> = Mutex::new(None);
+
+fn apply_fetch_event(expected_epoch: u64, event: FetchEvent) {
+    let Ok(mut guard) = BRIDGE_STATE.lock() else {
+        return;
+    };
+    let Some(state) = guard.as_mut() else {
+        return;
+    };
+    if state.init_epoch != expected_epoch {
+        return;
+    }
+
+    let current_gen = state.active_generation.load(Ordering::Acquire);
+    match event {
+        FetchEvent::CacheHit {
+            generation,
+            doc,
+            from_disk: _,
+        } => {
+            if generation != current_gen {
+                state
+                    .stats
+                    .stale_results_discarded
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            install_lyrics_document(state, generation, doc, true);
+        }
+        FetchEvent::Partial { generation, doc } => {
+            if generation != current_gen {
+                state
+                    .stats
+                    .stale_results_discarded
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            install_lyrics_document(state, generation, doc, false);
+        }
+        FetchEvent::Completed {
+            generation,
+            outcome,
+            doc,
+            elapsed_ms: _,
+        } => {
+            if generation != current_gen {
+                state
+                    .stats
+                    .stale_results_discarded
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            if let Some(d) = doc {
+                let from_cache = matches!(
+                    outcome,
+                    RequestOutcome::CacheHitMemory | RequestOutcome::CacheHitDisk
+                );
+                install_lyrics_document(state, generation, d, from_cache);
+            } else {
+                state.cache_hit = false;
+                state.lyrics_status = match outcome {
+                    RequestOutcome::OfflineMiss => HaloLyricsStatus::OfflineMiss,
+                    RequestOutcome::Cancelled => HaloLyricsStatus::Cancelled,
+                    RequestOutcome::TimedOut => HaloLyricsStatus::Error,
+                    _ => HaloLyricsStatus::NotFound,
+                };
+            }
+        }
+    }
+}
+
+fn install_lyrics_document(
+    state: &mut BridgeState,
+    generation: u64,
+    doc: Arc<LyricsDocument>,
+    cache_hit: bool,
+) {
+    state.document_generation = generation;
+    state.cache_hit = cache_hit;
+    state.lyrics_status = if doc.instrumental {
+        HaloLyricsStatus::Instrumental
+    } else {
+        HaloLyricsStatus::Ready
+    };
+    state.sync_engine.set_document(Some(doc));
+}
 
 fn ffi_guard<F>(f: F) -> i32
 where
@@ -261,38 +629,27 @@ where
 fn check_abi_compatible(expected_abi_version: u32) -> bool {
     let major = expected_abi_version >> 16;
     let minor = expected_abi_version & 0xFFFF;
-    #[allow(clippy::absurd_extreme_comparisons)]
-    let minor_ok = minor <= HALO_BRIDGE_ABI_VERSION_MINOR;
-    major == HALO_BRIDGE_ABI_VERSION_MAJOR && minor_ok
+    major == HALO_BRIDGE_ABI_VERSION_MAJOR && minor <= HALO_BRIDGE_ABI_VERSION_MINOR
 }
 
-/// Validates and borrows a UTF-8 string slice from an FFI descriptor.
-///
-/// # Safety
-/// If `slice.len > 0`, `slice.ptr` must point to at least `slice.len` readable bytes
-/// valid for the duration of this synchronous call.
-unsafe fn read_utf8_slice<'a>(slice: HaloUtf8Slice) -> Result<&'a str, HaloBridgeStatus> {
+unsafe fn read_utf8_slice_bounded<'a>(
+    slice: HaloUtf8Slice,
+    max_bytes: usize,
+) -> Result<&'a str, HaloBridgeStatus> {
     if slice.len == 0 {
         return Ok("");
     }
     if slice.ptr.is_null() {
         return Err(HaloBridgeStatus::NullPointer);
     }
-    if slice.len > MAX_FFI_STRING_BYTES {
+    if slice.len > max_bytes {
         return Err(HaloBridgeStatus::InvalidArgument);
     }
-    // SAFETY: Non-null pointer validated, `slice.len` bounded to `MAX_FFI_STRING_BYTES`,
-    // and caller contract guarantees buffer validity for the synchronous duration of the call.
+    // SAFETY: Non-null pointer validated, `slice.len <= max_bytes`, valid for synchronous call.
     let bytes = unsafe { std::slice::from_raw_parts(slice.ptr, slice.len) };
     std::str::from_utf8(bytes).map_err(|_| HaloBridgeStatus::InvalidUtf8)
 }
 
-/// Copies UTF-8 string `src` into caller-provided `dst_buf` up to `dst_cap` bytes and
-/// optionally writes full byte length into `out_len`.
-///
-/// # Safety
-/// - If `dst_cap > 0`, `dst_buf` must be non-null and writable for `dst_cap` bytes.
-/// - If `out_len` is non-null, it must be properly aligned and writable.
 unsafe fn write_utf8_output(
     src: &str,
     dst_buf: *mut u8,
@@ -310,7 +667,7 @@ unsafe fn write_utf8_output(
         }
         let copy_len = src_bytes.len().min(dst_cap);
         if copy_len > 0 {
-            // SAFETY: Non-null `dst_buf` has capacity `dst_cap >= copy_len`; `src_bytes` and `dst_buf` do not overlap.
+            // SAFETY: Non-null buffer checked and non-overlapping copy of `copy_len` bytes.
             unsafe {
                 std::ptr::copy_nonoverlapping(src_bytes.as_ptr(), dst_buf, copy_len);
             }
@@ -325,9 +682,13 @@ pub extern "C" fn halo_bridge_abi_version() -> u32 {
     HALO_BRIDGE_ABI_VERSION
 }
 
-/// Initializes the Rust bridge subsystem if not yet initialized.
-///
-/// Repeated calls while initialized validate ABI compatibility and succeed idempotently.
+/// Returns shared Windows QPC monotonic clock in nanoseconds.
+#[unsafe(no_mangle)]
+pub extern "C" fn halo_bridge_monotonic_now_ns() -> u64 {
+    monotonic_now_ns()
+}
+
+/// Initializes the Rust bridge subsystem and background lyrics runtime if not yet initialized.
 #[unsafe(no_mangle)]
 pub extern "C" fn halo_bridge_init(expected_abi_version: u32) -> i32 {
     ffi_guard(|| {
@@ -349,29 +710,38 @@ pub extern "C" fn halo_bridge_init(expected_abi_version: u32) -> i32 {
     })
 }
 
-/// Shuts down the Rust bridge subsystem and releases all owned state.
-///
-/// Idempotent: calling when already shut down returns `HALO_BRIDGE_OK`.
+/// Shuts down the Rust bridge subsystem, cancels active tasks, and joins worker threads outside locks.
 #[unsafe(no_mangle)]
 pub extern "C" fn halo_bridge_shutdown() -> i32 {
     ffi_guard(|| {
+        let mut worker: Option<WorkerHandle> = None;
         match BRIDGE_STATE.lock() {
             Ok(mut guard) => {
-                *guard = None;
-                HaloBridgeStatus::Ok
+                if let Some(mut state) = guard.take() {
+                    worker = state.worker.take();
+                }
             }
             Err(poisoned) => {
-                // Clear poisoned state during explicit shutdown so re-initialization can recover cleanly.
                 let mut guard = poisoned.into_inner();
-                *guard = None;
+                if let Some(mut state) = guard.take() {
+                    worker = state.worker.take();
+                }
                 BRIDGE_STATE.clear_poison();
-                HaloBridgeStatus::Ok
             }
         }
+
+        if let Some(mut handle) = worker {
+            let _ = handle.shutdown_tx.send(true);
+            let _ = handle.lookup_tx.send(None);
+            if let Some(jh) = handle.join_handle.take() {
+                let _ = jh.join();
+            }
+        }
+        HaloBridgeStatus::Ok
     })
 }
 
-/// Returns `1` if the bridge subsystem is initialized, `0` otherwise.
+/// Returns `1` if initialized, `0` otherwise.
 #[unsafe(no_mangle)]
 pub extern "C" fn halo_bridge_is_initialized() -> u8 {
     catch_unwind(AssertUnwindSafe(|| match BRIDGE_STATE.lock() {
@@ -381,11 +751,10 @@ pub extern "C" fn halo_bridge_is_initialized() -> u8 {
     .unwrap_or_default()
 }
 
-/// Submits a playback snapshot from C++ into the Rust subsystem.
+/// Submits an authoritative playback snapshot from C++ into the Rust engine.
 ///
 /// # Safety
-/// - `snapshot` must point to a valid, initialized `HaloPlaybackSnapshot` for the duration of this call.
-/// - Any string slice with `len > 0` inside `snapshot` must reference valid UTF-8 memory for this call.
+/// - `snapshot` must point to a valid, initialized `HaloPlaybackSnapshot` for this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn halo_bridge_submit_snapshot(snapshot: *const HaloPlaybackSnapshot) -> i32 {
     ffi_guard(|| {
@@ -393,7 +762,7 @@ pub unsafe extern "C" fn halo_bridge_submit_snapshot(snapshot: *const HaloPlayba
             return HaloBridgeStatus::NullPointer;
         }
 
-        // SAFETY: Checked non-null; caller guarantees pointer validity for synchronous call.
+        // SAFETY: Validated non-null pointer for synchronous call lifetime.
         let snap = unsafe { &*snapshot };
 
         let mut guard = match BRIDGE_STATE.lock() {
@@ -440,32 +809,34 @@ pub unsafe extern "C" fn halo_bridge_submit_snapshot(snapshot: *const HaloPlayba
             return HaloBridgeStatus::InvalidArgument;
         }
 
-        // SAFETY: `snap` is valid for this call; `read_utf8_slice` checks null pointers and length bounds.
-        let session_str = match unsafe { read_utf8_slice(snap.session_id) } {
+        // SAFETY: Valid slices bounded by `MAX_FFI_STRING_BYTES` for call duration.
+        let session_str =
+            match unsafe { read_utf8_slice_bounded(snap.session_id, MAX_FFI_STRING_BYTES) } {
+                Ok(s) => s,
+                Err(e) => {
+                    state.snapshots_rejected_invalid += 1;
+                    return e;
+                }
+            };
+        // SAFETY: Same synchronous validity contract.
+        let title_str = match unsafe { read_utf8_slice_bounded(snap.title, MAX_FFI_STRING_BYTES) } {
             Ok(s) => s,
             Err(e) => {
                 state.snapshots_rejected_invalid += 1;
                 return e;
             }
         };
-        // SAFETY: Same lifetime and bounds validation as above.
-        let title_str = match unsafe { read_utf8_slice(snap.title) } {
+        // SAFETY: Same synchronous validity contract.
+        let artist_str = match unsafe { read_utf8_slice_bounded(snap.artist, MAX_FFI_STRING_BYTES) }
+        {
             Ok(s) => s,
             Err(e) => {
                 state.snapshots_rejected_invalid += 1;
                 return e;
             }
         };
-        // SAFETY: Same lifetime and bounds validation as above.
-        let artist_str = match unsafe { read_utf8_slice(snap.artist) } {
-            Ok(s) => s,
-            Err(e) => {
-                state.snapshots_rejected_invalid += 1;
-                return e;
-            }
-        };
-        // SAFETY: Same lifetime and bounds validation as above.
-        let album_str = match unsafe { read_utf8_slice(snap.album) } {
+        // SAFETY: Same synchronous validity contract.
+        let album_str = match unsafe { read_utf8_slice_bounded(snap.album, MAX_FFI_STRING_BYTES) } {
             Ok(s) => s,
             Err(e) => {
                 state.snapshots_rejected_invalid += 1;
@@ -492,7 +863,8 @@ pub unsafe extern "C" fn halo_bridge_submit_snapshot(snapshot: *const HaloPlayba
                 || state.latest.title != title_str
                 || state.latest.artist != artist_str
                 || state.latest.album != album_str);
-        if explicit_track_change || metadata_changed {
+        let track_changed = explicit_track_change || metadata_changed;
+        if track_changed {
             state.track_change_count += 1;
         }
 
@@ -500,7 +872,6 @@ pub unsafe extern "C" fn halo_bridge_submit_snapshot(snapshot: *const HaloPlayba
             state.seek_discontinuity_count += 1;
         }
 
-        // Reuse String capacities without per-call heap reallocation when capacity suffices.
         state.latest.session_id.clear();
         state.latest.session_id.push_str(session_str);
         state.latest.title.clear();
@@ -528,6 +899,69 @@ pub unsafe extern "C" fn halo_bridge_submit_snapshot(snapshot: *const HaloPlayba
         state.has_snapshot = true;
         state.snapshots_accepted += 1;
 
+        let effective_gen = snap.track_generation;
+        let obs = PlaybackObservation {
+            track_generation: effective_gen,
+            session_id: state.latest.session_id.clone(),
+            status: status.to_clock_status(),
+            has_position: (snap.validity_flags & HALO_VALID_POSITION) != 0,
+            has_duration: (snap.validity_flags & HALO_VALID_DURATION) != 0,
+            has_rate: (snap.validity_flags & HALO_VALID_PLAYBACK_RATE) != 0,
+            position_100ns: snap.position_100ns,
+            duration_100ns: snap.duration_100ns,
+            playback_rate: state.latest.playback_rate,
+            observed_monotonic_ns: snap.observed_monotonic_ns,
+            anchor_monotonic_ns: snap.position_anchor_monotonic_ns,
+            is_track_change: track_changed,
+            is_session_change: explicit_session_change || implicit_session_change,
+            is_seek_discontinuity: (snap.event_flags & HALO_EVENT_SEEK_DISCONTINUITY) != 0,
+            is_session_cleared,
+        };
+        state.clock.update(&obs);
+
+        if is_session_cleared {
+            state
+                .active_generation
+                .store(effective_gen, Ordering::Release);
+            state.document_generation = 0;
+            state.sync_engine.clear();
+            state.lyrics_status = HaloLyricsStatus::Idle;
+            state.cache_hit = false;
+        } else if track_changed {
+            state
+                .active_generation
+                .store(effective_gen, Ordering::Release);
+            state.document_generation = 0;
+            state.sync_engine.clear();
+            state.cache_hit = false;
+
+            let duration_ms = ((snap.validity_flags & HALO_VALID_DURATION) != 0
+                && snap.duration_100ns > 0)
+                .then_some((snap.duration_100ns / 10_000) as u64);
+            let mut query = TrackQuery::from_metadata(
+                &state.latest.title,
+                &state.latest.artist,
+                (!state.latest.album.is_empty()).then(|| state.latest.album.clone()),
+                duration_ms,
+            );
+            query.session_id =
+                (!state.latest.session_id.is_empty()).then(|| state.latest.session_id.clone());
+            query.track_generation = effective_gen;
+
+            if !query.title.trim().is_empty() {
+                state.lyrics_status = HaloLyricsStatus::Loading;
+                if let Some(worker) = state.worker.as_ref() {
+                    let _ = worker.lookup_tx.send(Some(PendingLookup {
+                        generation: effective_gen,
+                        query,
+                        offline_mode: state.offline_mode,
+                    }));
+                }
+            } else {
+                state.lyrics_status = HaloLyricsStatus::Idle;
+            }
+        }
+
         HaloBridgeStatus::Ok
     })
 }
@@ -535,8 +969,7 @@ pub unsafe extern "C" fn halo_bridge_submit_snapshot(snapshot: *const HaloPlayba
 /// Copies diagnostic counters and scalar fields from the latest snapshot into `out_diag`.
 ///
 /// # Safety
-/// `out_diag` must point to a writable `HaloBridgeDiagnostics` with `struct_size` set to
-/// `sizeof(HaloBridgeDiagnostics)`.
+/// `out_diag` must point to a writable `HaloBridgeDiagnostics` with `struct_size` set.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn halo_bridge_get_diagnostics(out_diag: *mut HaloBridgeDiagnostics) -> i32 {
     ffi_guard(|| {
@@ -544,7 +977,7 @@ pub unsafe extern "C" fn halo_bridge_get_diagnostics(out_diag: *mut HaloBridgeDi
             return HaloBridgeStatus::NullPointer;
         }
 
-        // SAFETY: Checked non-null; caller guarantees valid aligned `HaloBridgeDiagnostics`.
+        // SAFETY: Validated non-null writable destination struct.
         let out = unsafe { &mut *out_diag };
         if out.struct_size != size_of::<HaloBridgeDiagnostics>() as u32 {
             return HaloBridgeStatus::InvalidArgument;
@@ -588,8 +1021,7 @@ pub unsafe extern "C" fn halo_bridge_get_diagnostics(out_diag: *mut HaloBridgeDi
 /// Copies stored UTF-8 metadata strings into caller-owned buffers.
 ///
 /// # Safety
-/// - Any non-zero `*_cap` requires its corresponding `*_buf` to be non-null and writable for `*_cap` bytes.
-/// - Any non-null `out_*_len` pointer must be aligned and writable.
+/// Caller buffers with non-zero capacities must be writable; `out_*_len` must be valid if non-null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn halo_bridge_copy_metadata(
     session_buf: *mut u8,
@@ -615,7 +1047,7 @@ pub unsafe extern "C" fn halo_bridge_copy_metadata(
             return HaloBridgeStatus::NotInitialized;
         };
 
-        // SAFETY: Output pointers and capacities checked per `write_utf8_output` safety contract.
+        // SAFETY: Output pointers checked per `write_utf8_output` contract.
         let s1 = unsafe {
             write_utf8_output(
                 &state.latest.session_id,
@@ -627,21 +1059,288 @@ pub unsafe extern "C" fn halo_bridge_copy_metadata(
         if s1 != HaloBridgeStatus::Ok {
             return s1;
         }
-        // SAFETY: Output pointers and capacities checked per `write_utf8_output` safety contract.
+        // SAFETY: Output pointers checked per `write_utf8_output` contract.
         let s2 =
             unsafe { write_utf8_output(&state.latest.title, title_buf, title_cap, out_title_len) };
         if s2 != HaloBridgeStatus::Ok {
             return s2;
         }
-        // SAFETY: Output pointers and capacities checked per `write_utf8_output` safety contract.
+        // SAFETY: Output pointers checked per `write_utf8_output` contract.
         let s3 = unsafe {
             write_utf8_output(&state.latest.artist, artist_buf, artist_cap, out_artist_len)
         };
         if s3 != HaloBridgeStatus::Ok {
             return s3;
         }
-        // SAFETY: Output pointers and capacities checked per `write_utf8_output` safety contract.
+        // SAFETY: Output pointers checked per `write_utf8_output` contract.
         unsafe { write_utf8_output(&state.latest.album, album_buf, album_cap, out_album_len) }
+    })
+}
+
+/// Evaluates clock estimation and deterministic active lyrics state at `now_monotonic_ns`.
+///
+/// # Safety
+/// `out_state` must point to a writable `HaloLyricsState` with `struct_size == sizeof(HaloLyricsState)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn halo_bridge_get_lyrics_state(
+    now_monotonic_ns: u64,
+    out_state: *mut HaloLyricsState,
+) -> i32 {
+    ffi_guard(|| {
+        if out_state.is_null() {
+            return HaloBridgeStatus::NullPointer;
+        }
+        // SAFETY: Validated non-null writable destination struct.
+        let out = unsafe { &mut *out_state };
+        if out.struct_size != size_of::<HaloLyricsState>() as u32 {
+            return HaloBridgeStatus::InvalidArgument;
+        }
+
+        let mut guard = match BRIDGE_STATE.lock() {
+            Ok(g) => g,
+            Err(_) => return HaloBridgeStatus::Poisoned,
+        };
+        let Some(state) = guard.as_mut() else {
+            return HaloBridgeStatus::NotInitialized;
+        };
+
+        let query_ns = if now_monotonic_ns == 0 {
+            monotonic_now_ns()
+        } else {
+            now_monotonic_ns
+        };
+        let est = state.clock.estimate_at(query_ns);
+        let active_gen = state.active_generation.load(Ordering::Acquire);
+
+        *out = HaloLyricsState::empty();
+        out.lyrics_status = state.lyrics_status as i32;
+        out.clock_confidence = est.confidence as i32;
+        out.reconcile_mode = est.reconcile_mode as i32;
+        out.is_advancing = u8::from(est.is_advancing);
+        out.cache_hit = u8::from(state.cache_hit);
+        out.offline_mode = u8::from(state.offline_mode);
+        out.track_generation = active_gen;
+        out.estimated_position_ms = est.estimated_position_ms;
+        out.authoritative_position_ms = (est.authoritative_position_100ns.max(0) / 10_000) as u64;
+        out.snapshot_age_ms = est.snapshot_age_ms;
+        out.clock_correction_ms = est.correction_ms;
+        out.global_offset_ms = state.sync_engine.global_offset_ms();
+        out.effective_position_ms = state.sync_engine.apply_offset(est.estimated_position_ms);
+
+        out.requests_started = state.stats.requests_started.load(Ordering::Relaxed);
+        out.requests_cancelled = state.stats.requests_cancelled.load(Ordering::Relaxed);
+        out.stale_results_discarded = state.stats.stale_results_discarded.load(Ordering::Relaxed);
+        out.cache_hits = state.stats.cache_hits_memory.load(Ordering::Relaxed)
+            + state.stats.cache_hits_disk.load(Ordering::Relaxed);
+        out.cache_misses = state.stats.cache_misses.load(Ordering::Relaxed);
+
+        if state.document_generation == active_gen
+            && let Some(doc) = state.sync_engine.document().cloned()
+        {
+            out.sync_quality = doc.sync_quality as i32;
+            out.timing_provenance = doc.timing_provenance as i32;
+            out.match_confidence = doc.match_confidence;
+            out.line_count = doc.lines.len() as u32;
+
+            let frame = state.sync_engine.query(est.estimated_position_ms);
+            out.effective_position_ms = frame.effective_position_ms;
+            out.in_instrumental = u8::from(frame.in_instrumental);
+            out.active_line_count = frame.active_lines.len() as u32;
+            out.primary_line_index = frame.primary_line_index.map_or(-1, |i| i as i32);
+            out.previous_line_index = frame.previous_line_index.map_or(-1, |i| i as i32);
+            out.next_line_index = frame.next_line_index.map_or(-1, |i| i as i32);
+
+            if let Some(primary) = frame
+                .primary_line_index
+                .and_then(|pi| frame.active_lines.iter().find(|a| a.line_index == pi))
+            {
+                out.primary_line_progress = primary.line_progress as f32;
+                if let Some(tok) = &primary.active_token {
+                    out.active_token_index = tok.token_index as i32;
+                    out.active_token_progress = tok.progress as f32;
+                }
+            }
+        }
+
+        HaloBridgeStatus::Ok
+    })
+}
+
+/// Copies active provider ID, primary lyric line, and active word/syllable UTF-8 strings.
+///
+/// # Safety
+/// Caller buffers and output length pointers must respect `write_utf8_output` safety contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn halo_bridge_copy_lyrics_diagnostics(
+    now_monotonic_ns: u64,
+    provider_buf: *mut u8,
+    provider_cap: usize,
+    out_provider_len: *mut usize,
+    line_buf: *mut u8,
+    line_cap: usize,
+    out_line_len: *mut usize,
+    word_buf: *mut u8,
+    word_cap: usize,
+    out_word_len: *mut usize,
+) -> i32 {
+    ffi_guard(|| {
+        let mut guard = match BRIDGE_STATE.lock() {
+            Ok(g) => g,
+            Err(_) => return HaloBridgeStatus::Poisoned,
+        };
+        let Some(state) = guard.as_mut() else {
+            return HaloBridgeStatus::NotInitialized;
+        };
+
+        let query_ns = if now_monotonic_ns == 0 {
+            monotonic_now_ns()
+        } else {
+            now_monotonic_ns
+        };
+        let est = state.clock.estimate_at(query_ns);
+        let active_gen = state.active_generation.load(Ordering::Acquire);
+
+        let mut provider_str = String::new();
+        let mut line_str = String::new();
+        let mut word_str = String::new();
+
+        if state.document_generation == active_gen
+            && let Some(doc) = state.sync_engine.document().cloned()
+        {
+            provider_str = doc.provider_id.clone();
+            let frame = state.sync_engine.query(est.estimated_position_ms);
+            if let Some(pi) = frame.primary_line_index
+                && let Some(line) = doc.lines.get(pi)
+            {
+                line_str = line.text.clone();
+                if let Some(active) = frame.active_lines.iter().find(|a| a.line_index == pi)
+                    && let Some(tok_state) = &active.active_token
+                    && let Some(tok) = line.tokens.get(tok_state.token_index)
+                {
+                    word_str = tok.text.clone();
+                }
+            }
+        }
+
+        // SAFETY: Output pointers validated inside `write_utf8_output`.
+        let s1 = unsafe {
+            write_utf8_output(&provider_str, provider_buf, provider_cap, out_provider_len)
+        };
+        if s1 != HaloBridgeStatus::Ok {
+            return s1;
+        }
+        // SAFETY: Output pointers validated inside `write_utf8_output`.
+        let s2 = unsafe { write_utf8_output(&line_str, line_buf, line_cap, out_line_len) };
+        if s2 != HaloBridgeStatus::Ok {
+            return s2;
+        }
+        // SAFETY: Output pointers validated inside `write_utf8_output`.
+        unsafe { write_utf8_output(&word_str, word_buf, word_cap, out_word_len) }
+    })
+}
+
+/// Sets global lyrics synchronization offset in milliseconds (`+ms` advances lyrics earlier).
+#[unsafe(no_mangle)]
+pub extern "C" fn halo_bridge_set_lyrics_offset_ms(offset_ms: i64) -> i32 {
+    ffi_guard(|| {
+        let mut guard = match BRIDGE_STATE.lock() {
+            Ok(g) => g,
+            Err(_) => return HaloBridgeStatus::Poisoned,
+        };
+        let Some(state) = guard.as_mut() else {
+            return HaloBridgeStatus::NotInitialized;
+        };
+        state.sync_engine.set_global_offset_ms(offset_ms);
+        HaloBridgeStatus::Ok
+    })
+}
+
+/// Enables or disables offline-only mode (`1` = cache only, `0` = online providers).
+#[unsafe(no_mangle)]
+pub extern "C" fn halo_bridge_set_offline_mode(offline: u8) -> i32 {
+    ffi_guard(|| {
+        let mut guard = match BRIDGE_STATE.lock() {
+            Ok(g) => g,
+            Err(_) => return HaloBridgeStatus::Poisoned,
+        };
+        let Some(state) = guard.as_mut() else {
+            return HaloBridgeStatus::NotInitialized;
+        };
+        state.offline_mode = offline != 0;
+        HaloBridgeStatus::Ok
+    })
+}
+
+/// Parses and installs synthetic lyrics for `track_generation` across the C ABI (testing harness).
+///
+/// # Safety
+/// `provider_id` and `payload` slices must reference valid UTF-8 buffers for this synchronous call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn halo_bridge_submit_synthetic_lyrics(
+    track_generation: u64,
+    format_kind: i32,
+    provider_id: HaloUtf8Slice,
+    payload: HaloUtf8Slice,
+) -> i32 {
+    ffi_guard(|| {
+        // SAFETY: Validated synchronously bounded UTF-8 slices.
+        let pid = match unsafe { read_utf8_slice_bounded(provider_id, MAX_FFI_STRING_BYTES) } {
+            Ok(s) if !s.is_empty() => s,
+            Ok(_) => "synthetic",
+            Err(e) => return e,
+        };
+        // SAFETY: Validated synchronously bounded UTF-8 slices.
+        let text = match unsafe { read_utf8_slice_bounded(payload, MAX_SYNTHETIC_BYTES) } {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+
+        let mut guard = match BRIDGE_STATE.lock() {
+            Ok(g) => g,
+            Err(_) => return HaloBridgeStatus::Poisoned,
+        };
+        let Some(state) = guard.as_mut() else {
+            return HaloBridgeStatus::NotInitialized;
+        };
+
+        let active_gen = state.active_generation.load(Ordering::Acquire);
+        if track_generation != active_gen {
+            state
+                .stats
+                .stale_results_discarded
+                .fetch_add(1, Ordering::Relaxed);
+            return HaloBridgeStatus::StaleSnapshot;
+        }
+
+        let query = TrackQuery::from_metadata(
+            &state.latest.title,
+            &state.latest.artist,
+            (!state.latest.album.is_empty()).then(|| state.latest.album.clone()),
+            (state.latest.duration_100ns > 0)
+                .then_some((state.latest.duration_100ns / 10_000) as u64),
+        );
+
+        let parsed_doc: Option<LyricsDocument> = match format_kind {
+            1 => parse_plain_text(text, pid).ok().flatten(),
+            2 => parse_lrc(text, pid).ok().flatten(),
+            3 => parse_ttml(text, pid).ok().flatten(),
+            4 => LastWaveProvider::parse_response_json(text, &query).ok(),
+            _ => {
+                if text.trim_start().starts_with('{') {
+                    LastWaveProvider::parse_response_json(text, &query).ok()
+                } else if text.contains("<tt") || text.contains("<p ") {
+                    parse_ttml(text, pid).ok().flatten()
+                } else {
+                    parse_lrc(text, pid).ok().flatten()
+                }
+            }
+        };
+
+        let Some(doc) = parsed_doc else {
+            return HaloBridgeStatus::InvalidArgument;
+        };
+        install_lyrics_document(state, track_generation, Arc::new(doc), false);
+        HaloBridgeStatus::Ok
     })
 }
 
@@ -715,11 +1414,8 @@ mod tests {
         );
         assert_eq!(halo_bridge_is_initialized(), 0);
 
-        // Valid init and idempotent repeat init.
-        assert_eq!(
-            halo_bridge_init(HALO_BRIDGE_ABI_VERSION),
-            HaloBridgeStatus::Ok as i32
-        );
+        // Backwards-compatible v1.0 minor check succeeds.
+        assert_eq!(halo_bridge_init(1u32 << 16), HaloBridgeStatus::Ok as i32);
         assert_eq!(halo_bridge_is_initialized(), 1);
         assert_eq!(
             halo_bridge_init(HALO_BRIDGE_ABI_VERSION),
@@ -731,7 +1427,6 @@ mod tests {
         assert_eq!(diag.initialized, 1);
         let epoch1 = diag.init_epoch;
 
-        // Shutdown and re-init cleanly increments epoch.
         assert_eq!(halo_bridge_shutdown(), HaloBridgeStatus::Ok as i32);
         assert_eq!(halo_bridge_is_initialized(), 0);
         assert_eq!(halo_bridge_shutdown(), HaloBridgeStatus::Ok as i32);
@@ -754,6 +1449,7 @@ mod tests {
             halo_bridge_init(HALO_BRIDGE_ABI_VERSION),
             HaloBridgeStatus::Ok as i32
         );
+        assert_eq!(halo_bridge_set_offline_mode(1), HaloBridgeStatus::Ok as i32);
 
         let session = "Spotify.exe";
         let title = "夜に駆ける (Racing into the Night) ♪";
@@ -769,7 +1465,6 @@ mod tests {
 
         assert_eq!(submit_safe(&snap), HaloBridgeStatus::Ok as i32);
 
-        // Submit play/pause + seek discontinuity snapshot.
         let mut snap2 = base_snapshot(2);
         snap2.session_id = make_slice(session);
         snap2.title = make_slice(title);
@@ -824,11 +1519,62 @@ mod tests {
     }
 
     #[test]
+    fn phase2b_synthetic_lyrics_sync_and_stale_generation_rejection() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let _ = halo_bridge_shutdown();
+        assert_eq!(
+            halo_bridge_init(HALO_BRIDGE_ABI_VERSION),
+            HaloBridgeStatus::Ok as i32
+        );
+        assert_eq!(halo_bridge_set_offline_mode(1), HaloBridgeStatus::Ok as i32);
+
+        let mut snap = base_snapshot(1);
+        snap.track_generation = 42;
+        snap.observed_monotonic_ns = 1_000_000_000;
+        snap.position_anchor_monotonic_ns = 1_000_000_000;
+        snap.position_100ns = 5_000 * 10_000; // 5.0s
+        snap.title = make_slice("Test Track");
+        snap.artist = make_slice("Test Artist");
+        assert_eq!(submit_safe(&snap), HaloBridgeStatus::Ok as i32);
+
+        let lrc = "[00:05.00]<00:05.00>Alpha <00:06.00>Beta<00:08.00>\n";
+        // Stale generation (41 != 42) must be rejected cleanly.
+        // SAFETY: Valid test slices.
+        let stale_res = unsafe {
+            halo_bridge_submit_synthetic_lyrics(41, 2, make_slice("lrc_test"), make_slice(lrc))
+        };
+        assert_eq!(stale_res, HaloBridgeStatus::StaleSnapshot as i32);
+
+        // Matching generation 42 succeeds.
+        // SAFETY: Valid test slices.
+        let ok_res = unsafe {
+            halo_bridge_submit_synthetic_lyrics(42, 2, make_slice("lrc_test"), make_slice(lrc))
+        };
+        assert_eq!(ok_res, HaloBridgeStatus::Ok as i32);
+
+        // Query at t = 2.5s after anchor -> estimated pos = 6.5s -> active line 0, token 1 ("Beta").
+        let mut lstate = HaloLyricsState::empty();
+        // SAFETY: Valid writable pointer.
+        // SAFETY: Valid writable pointer to test stack `HaloLyricsState`.
+        let g_res = unsafe { halo_bridge_get_lyrics_state(2_500_000_000, &mut lstate) };
+        assert_eq!(g_res, HaloBridgeStatus::Ok as i32);
+        assert_eq!(lstate.lyrics_status, HaloLyricsStatus::Ready as i32);
+        assert_eq!(
+            lstate.sync_quality,
+            halo_lyrics::model::SyncQuality::Word as i32
+        );
+        assert_eq!(lstate.estimated_position_ms, 6_500);
+        assert_eq!(lstate.primary_line_index, 0);
+        assert_eq!(lstate.active_token_index, 1);
+
+        assert_eq!(halo_bridge_shutdown(), HaloBridgeStatus::Ok as i32);
+    }
+
+    #[test]
     fn rejects_invalid_inputs_bad_utf8_and_stale_snapshots() {
         let _guard = TEST_LOCK.lock().unwrap();
         let _ = halo_bridge_shutdown();
 
-        // Submitting before init returns NotInitialized.
         let snap = base_snapshot(1);
         assert_eq!(submit_safe(&snap), HaloBridgeStatus::NotInitialized as i32);
 
@@ -836,8 +1582,8 @@ mod tests {
             halo_bridge_init(HALO_BRIDGE_ABI_VERSION),
             HaloBridgeStatus::Ok as i32
         );
+        assert_eq!(halo_bridge_set_offline_mode(1), HaloBridgeStatus::Ok as i32);
 
-        // Null pointer rejection.
         // SAFETY: Deliberately testing null pointer guard.
         let null_submit = unsafe { halo_bridge_submit_snapshot(std::ptr::null()) };
         assert_eq!(null_submit, HaloBridgeStatus::NullPointer as i32);
@@ -845,7 +1591,6 @@ mod tests {
         let null_diag = unsafe { halo_bridge_get_diagnostics(std::ptr::null_mut()) };
         assert_eq!(null_diag, HaloBridgeStatus::NullPointer as i32);
 
-        // Invalid UTF-8 bytes rejection.
         let bad_bytes: [u8; 3] = [0xFF, 0xFE, 0x80];
         let mut bad_utf8 = base_snapshot(1);
         bad_utf8.title = HaloUtf8Slice {
@@ -854,7 +1599,6 @@ mod tests {
         };
         assert_eq!(submit_safe(&bad_utf8), HaloBridgeStatus::InvalidUtf8 as i32);
 
-        // Null pointer with non-zero len rejection.
         let mut null_slice = base_snapshot(1);
         null_slice.artist = HaloUtf8Slice {
             ptr: std::ptr::null(),
@@ -865,7 +1609,6 @@ mod tests {
             HaloBridgeStatus::NullPointer as i32
         );
 
-        // Invalid struct_size & negative position & bad playback rate & seq=0.
         let mut bad_size = base_snapshot(1);
         bad_size.struct_size = 4;
         assert_eq!(
@@ -887,7 +1630,6 @@ mod tests {
             HaloBridgeStatus::InvalidArgument as i32
         );
 
-        // Accept seq=10, then reject stale seq=9 and duplicate seq=10.
         let ok_snap = base_snapshot(10);
         assert_eq!(submit_safe(&ok_snap), HaloBridgeStatus::Ok as i32);
 
@@ -919,13 +1661,14 @@ mod tests {
             halo_bridge_init(HALO_BRIDGE_ABI_VERSION),
             HaloBridgeStatus::Ok as i32
         );
+        assert_eq!(halo_bridge_set_offline_mode(1), HaloBridgeStatus::Ok as i32);
 
         let mut snap = base_snapshot(1);
-        snap.validity_flags = HALO_VALID_STATUS; // Title/artist/album/duration/pos/rate unavailable
+        snap.validity_flags = HALO_VALID_STATUS;
         snap.event_flags = HALO_EVENT_SESSION_CLEARED;
         snap.playback_status = HaloPlaybackStatus::Closed as i32;
-        snap.duration_100ns = -1; // Ignored because HALO_VALID_DURATION is unset
-        snap.playback_rate = 0.0; // Ignored because HALO_VALID_PLAYBACK_RATE is unset
+        snap.duration_100ns = -1;
+        snap.playback_rate = 0.0;
 
         assert_eq!(submit_safe(&snap), HaloBridgeStatus::Ok as i32);
 
@@ -954,6 +1697,7 @@ mod tests {
             halo_bridge_init(HALO_BRIDGE_ABI_VERSION),
             HaloBridgeStatus::Ok as i32
         );
+        assert_eq!(halo_bridge_set_offline_mode(1), HaloBridgeStatus::Ok as i32);
 
         std::thread::scope(|scope| {
             for t in 0..4u64 {
@@ -961,6 +1705,7 @@ mod tests {
                     for i in 1..=50u64 {
                         let seq = i + t * 10;
                         let mut snap = base_snapshot(seq);
+                        snap.track_generation = seq;
                         let title = format!("Track-{seq}");
                         snap.title = make_slice(&title);
                         let res = submit_safe(&snap);
@@ -970,6 +1715,10 @@ mod tests {
                         );
                         let mut diag = HaloBridgeDiagnostics::empty();
                         assert_eq!(diag_safe(&mut diag), HaloBridgeStatus::Ok as i32);
+                        let mut lstate = HaloLyricsState::empty();
+                        // SAFETY: Valid writable stack struct.
+                        let lr = unsafe { halo_bridge_get_lyrics_state(0, &mut lstate) };
+                        assert_eq!(lr, HaloBridgeStatus::Ok as i32);
                     }
                 });
             }
@@ -979,5 +1728,36 @@ mod tests {
         assert_eq!(diag_safe(&mut diag), HaloBridgeStatus::Ok as i32);
         assert!(diag.snapshots_accepted >= 1);
         assert_eq!(halo_bridge_shutdown(), HaloBridgeStatus::Ok as i32);
+    }
+
+    #[test]
+    fn rapid_track_burst_coalesces_and_shutdown_is_not_starved() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let _ = halo_bridge_shutdown();
+        assert_eq!(
+            halo_bridge_init(HALO_BRIDGE_ABI_VERSION),
+            HaloBridgeStatus::Ok as i32
+        );
+        assert_eq!(halo_bridge_set_offline_mode(1), HaloBridgeStatus::Ok as i32);
+
+        let start = std::time::Instant::now();
+        for i in 1..=1_000u64 {
+            let mut snap = base_snapshot(i);
+            snap.track_generation = i;
+            let title = format!("Burst Track #{i}");
+            snap.title = make_slice(&title);
+            snap.artist = make_slice("Stress Artist");
+            assert_eq!(submit_safe(&snap), HaloBridgeStatus::Ok as i32);
+        }
+
+        // Shutdown must complete rapidly without starving behind obsolete bursts.
+        let shut_t0 = std::time::Instant::now();
+        assert_eq!(halo_bridge_shutdown(), HaloBridgeStatus::Ok as i32);
+        let shut_ms = shut_t0.elapsed().as_millis();
+        assert!(
+            shut_ms < 1_000,
+            "shutdown stalled under burst: {shut_ms} ms"
+        );
+        assert!(start.elapsed().as_secs_f64() < 2.0);
     }
 }
