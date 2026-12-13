@@ -86,3 +86,5 @@ scratch/Lumn_x86_64
 
 # Local logs
 *.log
+# Project Prism - private research
+/Prism-Research/

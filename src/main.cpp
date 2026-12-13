@@ -27,6 +27,78 @@
 #include "ui/AODWindow.hpp"
 #include "bridge/HaloBridge.hpp"
 
+namespace
+{
+std::wstring Utf8ToWide(const std::string& utf8)
+{
+    if (utf8.empty()) return {};
+    int needed = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (needed <= 0) return {};
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), needed);
+    return out;
+}
+
+std::wstring FriendlyProviderName(const std::string& providerId)
+{
+    if (providerId.empty()) return {};
+    if (providerId == "lastwave" || providerId == "lastwave_lyrics_api" || providerId == "lastwave_api")
+        return L"LastWave Lyrics";
+    if (providerId == "lrclib") return L"LRCLIB";
+    if (providerId == "better_lyrics" || providerId == "betterlyrics") return L"BetterLyrics";
+    if (providerId == "lrc_red" || providerId == "lrcred") return L"lrc.red";
+    if (providerId == "lyrics_plus" || providerId == "lyricsplus") return L"LyricsPlus";
+    if (providerId == "kugou") return L"Kugou";
+    return Utf8ToWide(providerId);
+}
+
+std::wstring FormatLyricsProviderLabel(bool hasTrack, const HaloLyricsState& lstate, const std::string& providerId)
+{
+    if (!hasTrack)
+    {
+        return L"Waiting for active media session";
+    }
+    std::wstring prov = FriendlyProviderName(providerId);
+    switch (lstate.lyrics_status)
+    {
+    case HALO_LYRICS_LOADING:
+        return L"Searching providers...";
+    case HALO_LYRICS_READY:
+    {
+        const wchar_t* quality = L"Synced";
+        switch (lstate.sync_quality)
+        {
+        case HALO_SYNC_SYLLABLE:       quality = L"Syllable-synced"; break;
+        case HALO_SYNC_WORD:           quality = L"Word-synced"; break;
+        case HALO_SYNC_LINE:           quality = L"Line-synced"; break;
+        case HALO_SYNC_UNSYNCHRONIZED: quality = L"Unsynchronized"; break;
+        default: break;
+        }
+        std::wstring label = quality;
+        if (!prov.empty())
+        {
+            label += L" · " + prov;
+        }
+        if (lstate.cache_hit) label += L" · Cached";
+        if (lstate.offline_mode) label += L" · Offline";
+        return label;
+    }
+    case HALO_LYRICS_INSTRUMENTAL:
+        return prov.empty() ? L"Instrumental track" : (L"Instrumental · " + prov);
+    case HALO_LYRICS_OFFLINE_MISS:
+        return L"Offline · No cached lyrics";
+    case HALO_LYRICS_NOT_FOUND:
+        return L"No lyrics available";
+    case HALO_LYRICS_CANCELLED:
+        return L"Updating track lookup...";
+    case HALO_LYRICS_ERROR:
+        return L"Provider lookup unavailable";
+    default:
+        return L"Resonance idle";
+    }
+}
+} // namespace
+
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pCmdLine*/, int /*nCmdShow*/)
 {
     // Establish explicit Application User Model ID for Windows taskbar identity and window grouping
@@ -177,10 +249,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     renderer.SetThickness(lightingConfig.thickness);
     renderer.SetGlowMultiplier(lightingConfig.glowIntensity);
 
-    logFile << "[Halo] Initializing window (startVisible=" << (!backgroundMode ? "true" : "false") << ")..." << std::endl;
+    const bool startEdgeVisible = !backgroundMode && lightingConfig.edgeLightingEnabled;
+    logFile << "[Halo] Initializing window (startVisible=" << (startEdgeVisible ? "true" : "false") << ")..." << std::endl;
     bool initWindow = window.Initialize(hInstance, [&renderer](uint32_t width, uint32_t height) {
         renderer.Resize(width, height);
-    }, /*startVisible=*/!backgroundMode);
+    }, /*startVisible=*/startEdgeVisible);
 
     logFile << "[Halo] window.Initialize returned: " << initWindow << std::endl;
     if (!initWindow)
@@ -211,6 +284,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     logFile << "[Halo] Rust bridge initialized: " << rustBridgeInitialized
             << " (ABI v" << (lumn::bridge::HaloBridge::QueryAbiVersion() >> 16)
             << "." << (lumn::bridge::HaloBridge::QueryAbiVersion() & 0xFFFF) << ")" << std::endl;
+    bool lyricsSessionAllowed = !backgroundMode;
+    if (rustBridgeInitialized)
+    {
+        rustBridge.SetLyricsStyle(static_cast<int32_t>(lightingConfig.lyricsStyle));
+        rustBridge.SetLyricsOffsetMs(lightingConfig.lyricsOffsetMs);
+        rustBridge.SetLyricsEnabled(lyricsSessionAllowed && lightingConfig.lyricsEnabled);
+    }
 
     // Initialize Phase 3 GSMTC Media Session Watcher & Artwork Extractor
     auto mediaWatcher = std::make_shared<lumn::media::MediaSessionWatcher>();
@@ -240,6 +320,28 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
             if (eventFlags & lumn::media::PlaybackEventSessionCleared)    abiFlags |= HALO_EVENT_SESSION_CLEARED;
 
             rustBridge.SubmitSnapshot(input, abiFlags);
+        });
+        mediaWatcher->SetOnArtworkReady([&rustBridge](
+            uint64_t trackGen,
+            uint32_t srcW,
+            uint32_t srcH,
+            uint32_t decW,
+            uint32_t decH,
+            const lumn::media::RimPalette& pal,
+            const std::vector<uint8_t>& pbgraPixels
+        ) {
+            rustBridge.SubmitTrackArtwork(
+                trackGen,
+                srcW,
+                srcH,
+                decW,
+                decH,
+                0u,
+                pal.hot,
+                pal.deep,
+                pbgraPixels.empty() ? nullptr : pbgraPixels.data(),
+                pbgraPixels.size()
+            );
         });
     }
     bool mediaStarted = mediaWatcher->Start();
@@ -314,6 +416,67 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         mediaCard.ShowContextMenu();
     });
 
+    // Master toggle helpers keeping Studio toggles, tray menu, Window visibility, and Rust overlay synchronized
+    auto setEdgeLighting = [&](bool enabled) {
+        lightingConfig.edgeLightingEnabled = enabled;
+        lightingConfig.Save();
+        if (enabled)
+        {
+            if (!window.IsVisible())
+            {
+                window.Show();
+                renderer.TriggerActivationAnimation(forcedCorner);
+            }
+        }
+        else
+        {
+            if (window.IsVisible())
+            {
+                window.Hide();
+            }
+        }
+        if (lightingStudio.IsVisible() && lightingStudio.GetHandle())
+        {
+            InvalidateRect(lightingStudio.GetHandle(), nullptr, FALSE);
+        }
+    };
+
+    auto setLyricsEnabled = [&](bool enabled) {
+        lyricsSessionAllowed = true;
+        lightingConfig.lyricsEnabled = enabled;
+        lightingConfig.Save();
+        if (rustBridgeInitialized)
+        {
+            rustBridge.SetLyricsEnabled(enabled);
+            rustBridge.UpdateLyricsOverlay();
+        }
+        if (lightingStudio.IsVisible() && lightingStudio.GetHandle())
+        {
+            InvalidateRect(lightingStudio.GetHandle(), nullptr, FALSE);
+        }
+    };
+
+    lightingStudio.SetOnEdgeLightingToggled([setEdgeLighting](bool enabled) {
+        setEdgeLighting(enabled);
+    });
+    lightingStudio.SetOnLyricsToggled([setLyricsEnabled](bool enabled) {
+        setLyricsEnabled(enabled);
+    });
+    lightingStudio.SetOnLyricsOffsetChanged([&rustBridge, rustBridgeInitialized](int offsetMs) {
+        if (rustBridgeInitialized)
+        {
+            rustBridge.SetLyricsOffsetMs(offsetMs);
+            rustBridge.UpdateLyricsOverlay();
+        }
+    });
+    lightingStudio.SetOnLyricsStyleChanged([&rustBridge, rustBridgeInitialized](lumn::settings::LyricsStyle style) {
+        if (rustBridgeInitialized)
+        {
+            rustBridge.SetLyricsStyle(static_cast<int32_t>(style));
+            rustBridge.UpdateLyricsOverlay();
+        }
+    });
+
     // Unified ESC Key Dismissal Routing:
     // ESC dismisses the currently active visible interface in priority order.
     // ESC NEVER terminates the Halo Desktop application process; tray icon remains alive.
@@ -339,34 +502,38 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         // Priority 4: If Plasma Overlay is visible, hide it
         if (window.IsVisible())
         {
-            window.Hide();
+            setEdgeLighting(false);
             return true;
         }
         return true; // Interface dismissed; application remains running in tray
     });
 
-    // Tray Menu toggle for Plasma Rim Overlay
-    mediaCard.SetOnTogglePlasma([&window, &renderer, forcedCorner]() {
-        if (window.IsVisible())
-        {
-            window.Hide();
-        }
-        else
-        {
-            window.Show();
-            renderer.TriggerActivationAnimation(forcedCorner);
-        }
+    // Tray Menu toggle for Plasma Rim Overlay and Lyrics Overlay
+    mediaCard.SetOnTogglePlasma([&window, setEdgeLighting]() {
+        setEdgeLighting(!window.IsVisible());
     });
     mediaCard.SetPlasmaVisibleChecker([&window]() {
         return window.IsVisible();
     });
+    mediaCard.SetOnToggleLyrics([&lightingConfig, setLyricsEnabled]() {
+        setLyricsEnabled(!lightingConfig.lyricsEnabled);
+    });
+    mediaCard.SetLyricsVisibleChecker([&lightingConfig]() {
+        return lightingConfig.lyricsEnabled;
+    });
 
-    // Single-instance manual activation: when another instance launches normally, reveal both Media Card and Plasma Rim
-    mediaCard.SetOnActivateInstance([&window, &renderer, forcedCorner]() {
-        if (!window.IsVisible())
+    // Single-instance manual activation: reveal Media Card and Plasma Rim (when enabled)
+    mediaCard.SetOnActivateInstance([&window, &renderer, &lightingConfig, &rustBridge, rustBridgeInitialized, &lyricsSessionAllowed, forcedCorner]() {
+        lyricsSessionAllowed = true;
+        if (lightingConfig.edgeLightingEnabled && !window.IsVisible())
         {
             window.Show();
             renderer.TriggerActivationAnimation(forcedCorner);
+        }
+        if (rustBridgeInitialized && lightingConfig.lyricsEnabled)
+        {
+            rustBridge.SetLyricsEnabled(true);
+            rustBridge.UpdateLyricsOverlay();
         }
     });
 
@@ -380,8 +547,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     QueryPerformanceFrequency(&frequency);
     QueryPerformanceCounter(&startTime);
 
-    // Trigger initial activation reveal animation right as render loop begins (unless launched silently in background)
-    if (!backgroundMode)
+    // Trigger initial activation reveal animation right as render loop begins (only if Edge Lighting is visible)
+    if (startEdgeVisible)
     {
         renderer.TriggerActivationAnimation(forcedCorner);
     }
@@ -425,8 +592,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
             break;
         }
 
-        // Low-power background wait when all visual interfaces are dismissed
-        bool hasVisibleUI = window.IsVisible() || mediaCard.IsVisible() || lightingStudio.IsVisible() || aodWindow.IsActive();
+        // Low-power background wait when visual surfaces and lyrics are disabled
+        const bool lyricsActive = rustBridgeInitialized && lightingConfig.lyricsEnabled && lyricsSessionAllowed;
+        const bool studioOpen = lightingStudio.IsVisible();
+        const bool hasVisibleUI = window.IsVisible() || mediaCard.IsVisible() || studioOpen || aodWindow.IsActive() || lyricsActive;
         if (!hasVisibleUI)
         {
             MsgWaitForMultipleObjectsEx(0, nullptr, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
@@ -436,9 +605,36 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         // Query current media session track and target palette with generation tracking
         auto trackInfo = mediaWatcher->GetCurrentTrackInfo();
 
-        if (lightingStudio.IsVisible())
+        if (studioOpen)
         {
             lightingStudio.SetArtworkPalette(trackInfo.palette);
+            lumn::ui::LyricsPanelState panelState;
+            panelState.hasTrack = !trackInfo.title.empty() || !trackInfo.sourceApp.empty();
+            panelState.trackGeneration = trackInfo.generation;
+            panelState.title = trackInfo.title;
+            panelState.artist = trackInfo.artist;
+            panelState.artworkRGBA = trackInfo.cardArtworkRGBA;
+            panelState.artworkWidth = trackInfo.cardArtworkWidth;
+            panelState.artworkHeight = trackInfo.cardArtworkHeight;
+            if (rustBridgeInitialized)
+            {
+                HaloLyricsState panelLyrics{};
+                if (rustBridge.GetLyricsState(panelLyrics))
+                {
+                    std::string provUtf8, lineTxt, wordTxt;
+                    rustBridge.CopyLyricsDiagnosticsUtf8(provUtf8, lineTxt, wordTxt);
+                    panelState.lyricsStatus = panelLyrics.lyrics_status;
+                    panelState.syncQuality = panelLyrics.sync_quality;
+                    panelState.cacheHit = (panelLyrics.cache_hit != 0);
+                    panelState.offlineMode = (panelLyrics.offline_mode != 0);
+                    panelState.providerLabel = FormatLyricsProviderLabel(panelState.hasTrack, panelLyrics, provUtf8);
+                }
+            }
+            else
+            {
+                panelState.providerLabel = L"Lyrics engine offline";
+            }
+            lightingStudio.SetLyricsPanelState(panelState);
         }
 
         // Playback-aware animation freezing: advance continuous wave time only while actively playing
@@ -505,6 +701,18 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         if (mediaCard.IsVisible())
         {
             mediaCard.Render(timeSec);
+        }
+
+        // Synchronize native Rust Classic V0.1 overlay & WASAPI beat snapshot only while lyrics are active
+        if (lyricsActive)
+        {
+            rustBridge.SubmitAudioBeat(audioState);
+            rustBridge.UpdateLyricsOverlay();
+            // Avoid tight CPU spinning when neither Edge Plasma (D3D VSync) nor Media Card is rendering
+            if (!window.IsVisible() && !mediaCard.IsVisible())
+            {
+                MsgWaitForMultipleObjectsEx(0, nullptr, 16, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            }
         }
 
         // Phase 2B headless diagnostic trace (logs transitions or `--lyrics-diag` active lines).

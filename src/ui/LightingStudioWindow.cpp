@@ -135,7 +135,7 @@ bool LightingStudioWindow::Initialize(HINSTANCE hInstance, settings::LightingCon
     m_hWnd = CreateWindowExW(
         exStyle,
         LIGHTING_STUDIO_CLASS,
-        L"Halo Lighting Studio",
+        L"Halo Desktop Studio",
         style,
         CW_USEDEFAULT, CW_USEDEFAULT,
         static_cast<int>(DESIGN_WIDTH), static_cast<int>(DESIGN_HEIGHT),
@@ -153,7 +153,7 @@ bool LightingStudioWindow::Initialize(HINSTANCE hInstance, settings::LightingCon
         SendMessageW(m_hWnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(hIconSm));
     }
 
-    // Determine actual DPI for the newly created window on its active monitor
+    // Determine actual DPI and monitor work area for the newly created window
     UINT dpi = GetWindowDpi(m_hWnd);
     float scale = static_cast<float>(dpi) / 96.0f;
 
@@ -165,10 +165,26 @@ bool LightingStudioWindow::Initialize(HINSTANCE hInstance, settings::LightingCon
 
     int winW = wr.right - wr.left;
     int winH = wr.bottom - wr.top;
-    int posX = (GetSystemMetrics(SM_CXSCREEN) - winW) / 2;
-    int posY = (GetSystemMetrics(SM_CYSCREEN) - winH) / 2;
 
-    SetWindowPos(m_hWnd, nullptr, posX, posY, winW, winH, SWP_NOZORDER | SWP_NOACTIVATE);
+    HMONITOR hMon = MonitorFromWindow(m_hWnd, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(hMon, &mi))
+    {
+        int workW = mi.rcWork.right - mi.rcWork.left;
+        int workH = mi.rcWork.bottom - mi.rcWork.top;
+        winW = (std::min)(winW, (std::max)(workW - 16, 320));
+        winH = (std::min)(winH, (std::max)(workH - 16, 240));
+        int posX = mi.rcWork.left + (std::max)(0, (workW - winW) / 2);
+        int posY = mi.rcWork.top + (std::max)(0, (workH - winH) / 2);
+        SetWindowPos(m_hWnd, nullptr, posX, posY, winW, winH, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    else
+    {
+        int posX = (GetSystemMetrics(SM_CXSCREEN) - winW) / 2;
+        int posY = (GetSystemMetrics(SM_CYSCREEN) - winH) / 2;
+        SetWindowPos(m_hWnd, nullptr, posX, posY, winW, winH, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
 
     // Enable Windows 11 immersive dark mode and rounded window corners
     BOOL useDarkMode = TRUE;
@@ -225,6 +241,68 @@ void LightingStudioWindow::SetArtworkPalette(const media::RimPalette& palette)
     if (IsVisible())
     {
         InvalidateRect(m_hWnd, nullptr, FALSE);
+    }
+}
+
+void LightingStudioWindow::SetLyricsPanelState(const LyricsPanelState& state)
+{
+    bool changed = (m_lyricsState.hasTrack != state.hasTrack) ||
+                   (m_lyricsState.trackGeneration != state.trackGeneration) ||
+                   (m_lyricsState.lyricsStatus != state.lyricsStatus) ||
+                   (m_lyricsState.syncQuality != state.syncQuality) ||
+                   (m_lyricsState.cacheHit != state.cacheHit) ||
+                   (m_lyricsState.offlineMode != state.offlineMode) ||
+                   (m_lyricsState.title != state.title) ||
+                   (m_lyricsState.artist != state.artist) ||
+                   (m_lyricsState.providerLabel != state.providerLabel) ||
+                   (m_lyricsState.artworkWidth != state.artworkWidth);
+    if (!changed) return;
+
+    m_lyricsState = state;
+    UpdateLyricsArtworkBitmap();
+    if (IsVisible())
+    {
+        InvalidateRect(m_hWnd, nullptr, FALSE);
+    }
+}
+
+void LightingStudioWindow::UpdateLyricsArtworkBitmap()
+{
+    if (!m_renderTarget) return;
+
+    if (m_lyricsState.artworkRGBA.empty() || m_lyricsState.artworkWidth == 0 || m_lyricsState.artworkHeight == 0)
+    {
+        m_lyricsArtworkBitmap.Reset();
+        m_uploadedArtworkGen = 0;
+        return;
+    }
+
+    const size_t expectedBytes = static_cast<size_t>(m_lyricsState.artworkWidth) * m_lyricsState.artworkHeight * 4;
+    if (m_lyricsState.artworkRGBA.size() < expectedBytes)
+    {
+        return;
+    }
+    if (m_lyricsArtworkBitmap && m_uploadedArtworkGen == m_lyricsState.trackGeneration && m_lyricsState.trackGeneration != 0)
+    {
+        return;
+    }
+
+    D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+        D2D1::PixelFormat(DXGI_FORMAT_R8G8B8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f, 96.0f
+    );
+    Microsoft::WRL::ComPtr<ID2D1Bitmap> bmp;
+    HRESULT hr = m_renderTarget->CreateBitmap(
+        D2D1::SizeU(m_lyricsState.artworkWidth, m_lyricsState.artworkHeight),
+        m_lyricsState.artworkRGBA.data(),
+        m_lyricsState.artworkWidth * 4,
+        &props,
+        &bmp
+    );
+    if (SUCCEEDED(hr) && bmp)
+    {
+        m_lyricsArtworkBitmap = bmp;
+        m_uploadedArtworkGen = m_lyricsState.trackGeneration;
     }
 }
 
@@ -289,6 +367,27 @@ bool LightingStudioWindow::CreateDeviceResources()
 
     if (m_tfMono) m_tfMono->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
 
+    m_dwriteFactory->CreateTextFormat(
+        L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL, 13.5f, L"en-us", &m_tfTrackTitle
+    );
+    m_dwriteFactory->CreateTextFormat(
+        L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL, 11.5f, L"en-us", &m_tfTrackMeta
+    );
+    auto configureSingleLineEllipsis = [&](IDWriteTextFormat* tf) {
+        if (!tf) return;
+        tf->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        Microsoft::WRL::ComPtr<IDWriteInlineObject> ellipsis;
+        if (SUCCEEDED(m_dwriteFactory->CreateEllipsisTrimmingSign(tf, &ellipsis)) && ellipsis)
+        {
+            DWRITE_TRIMMING trim{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+            tf->SetTrimming(&trim, ellipsis.Get());
+        }
+    };
+    configureSingleLineEllipsis(m_tfTrackTitle.Get());
+    configureSingleLineEllipsis(m_tfTrackMeta.Get());
+
     // Create dynamic color wheel bitmap
     D2D1_BITMAP_PROPERTIES bmpProps = D2D1::BitmapProperties(
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
@@ -299,13 +398,19 @@ bool LightingStudioWindow::CreateDeviceResources()
     if (FAILED(hr)) return false;
 
     m_lastWheelBrightness = -1.0f; // Force regeneration
+    m_uploadedArtworkGen = 0;
+    UpdateLyricsArtworkBitmap();
     return true;
 }
 
 void LightingStudioWindow::DiscardDeviceResources()
 {
+    m_lyricsArtworkBitmap.Reset();
+    m_uploadedArtworkGen = 0;
     m_wheelBitmap.Reset();
     m_brushSolid.Reset();
+    m_tfTrackMeta.Reset();
+    m_tfTrackTitle.Reset();
     m_tfMono.Reset();
     m_tfSmall.Reset();
     m_tfSmallCenter.Reset();
@@ -393,22 +498,232 @@ void LightingStudioWindow::ResetMediaCardDefaults()
     InvalidateRect(m_hWnd, nullptr, FALSE);
 }
 
+void LightingStudioWindow::RenderToggleSwitch(float x, float y, bool enabled)
+{
+    const float w = 52.0f;
+    const float h = 24.0f;
+    D2D1_ROUNDED_RECT track = D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + h), 12.0f, 12.0f);
+    if (enabled)
+    {
+        m_brushSolid->SetColor(D2D1::ColorF(0.133f, 0.773f, 0.369f, 1.0f)); // #22C55E
+    }
+    else
+    {
+        m_brushSolid->SetColor(D2D1::ColorF(0.18f, 0.19f, 0.23f, 1.0f));
+    }
+    m_renderTarget->FillRoundedRectangle(&track, m_brushSolid.Get());
+
+    m_brushSolid->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, enabled ? 0.18f : 0.12f));
+    m_renderTarget->DrawRoundedRectangle(&track, m_brushSolid.Get(), 1.0f);
+
+    float knobX = enabled ? (x + w - 12.0f) : (x + 12.0f);
+    D2D1_ELLIPSE knob = D2D1::Ellipse(D2D1::Point2F(knobX, y + 12.0f), 8.5f, 8.5f);
+    m_brushSolid->SetColor(D2D1::ColorF(0.98f, 0.98f, 1.0f, enabled ? 1.0f : 0.80f));
+    m_renderTarget->FillEllipse(&knob, m_brushSolid.Get());
+}
+
+void LightingStudioWindow::RenderLyricsSection()
+{
+    // Left Header: Lyrics Studio + master toggle
+    m_brushSolid->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+    m_renderTarget->DrawText(L"Lyrics Studio", 13, m_tfHeader.Get(), D2D1::RectF(24.0f, 14.0f, 344.0f, 34.0f), m_brushSolid.Get());
+
+    m_brushSolid->SetColor(D2D1::ColorF(0.55f, 0.55f, 0.60f, 1.0f));
+    const wchar_t* lyricsSub = m_config->lyricsEnabled
+        ? L"Classic lyrics display active"
+        : L"Lyrics overlay turned off";
+    m_renderTarget->DrawText(lyricsSub, static_cast<UINT32>(wcslen(lyricsSub)), m_tfSubheader.Get(), D2D1::RectF(24.0f, 34.0f, 344.0f, 50.0f), m_brushSolid.Get());
+
+    RenderToggleSwitch(364.0f, 18.0f, m_config->lyricsEnabled);
+
+    m_brushSolid->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.08f));
+    m_renderTarget->DrawLine(D2D1::Point2F(24.0f, 58.0f), D2D1::Point2F(416.0f, 58.0f), m_brushSolid.Get(), 1.0f);
+
+    // Section A: Current Track & Provider Information
+    D2D1_ROUNDED_RECT trackCard = D2D1::RoundedRect(D2D1::RectF(24.0f, 68.0f, 416.0f, 154.0f), 10.0f, 10.0f);
+    m_brushSolid->SetColor(D2D1::ColorF(0.125f, 0.130f, 0.160f, 1.0f));
+    m_renderTarget->FillRoundedRectangle(&trackCard, m_brushSolid.Get());
+    m_brushSolid->SetColor(D2D1::ColorF(0.22f, 0.23f, 0.28f, 1.0f));
+    m_renderTarget->DrawRoundedRectangle(&trackCard, m_brushSolid.Get(), 1.0f);
+
+    const D2D1_RECT_F artRect = D2D1::RectF(38.0f, 83.0f, 94.0f, 139.0f);
+    const D2D1_ROUNDED_RECT artRounded = D2D1::RoundedRect(artRect, 7.0f, 7.0f);
+    if (m_lyricsArtworkBitmap && m_lyricsState.hasTrack)
+    {
+        Microsoft::WRL::ComPtr<ID2D1RoundedRectangleGeometry> clipGeom;
+        if (SUCCEEDED(m_d2dFactory->CreateRoundedRectangleGeometry(&artRounded, &clipGeom)) && clipGeom)
+        {
+            Microsoft::WRL::ComPtr<ID2D1Layer> clipLayer;
+            if (SUCCEEDED(m_renderTarget->CreateLayer(nullptr, &clipLayer)) && clipLayer)
+            {
+                m_renderTarget->PushLayer(D2D1::LayerParameters(artRect, clipGeom.Get()), clipLayer.Get());
+                m_renderTarget->DrawBitmap(m_lyricsArtworkBitmap.Get(), &artRect);
+                m_renderTarget->PopLayer();
+            }
+            else
+            {
+                m_renderTarget->DrawBitmap(m_lyricsArtworkBitmap.Get(), &artRect);
+            }
+        }
+        m_brushSolid->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f));
+        m_renderTarget->DrawRoundedRectangle(&artRounded, m_brushSolid.Get(), 1.0f);
+    }
+    else
+    {
+        m_brushSolid->SetColor(D2D1::ColorF(0.17f, 0.18f, 0.22f, 1.0f));
+        m_renderTarget->FillRoundedRectangle(&artRounded, m_brushSolid.Get());
+        m_brushSolid->SetColor(D2D1::ColorF(0.45f, 0.47f, 0.55f, 1.0f));
+        m_renderTarget->DrawText(L"\u266B", 1, m_tfLabelCenter.Get(), D2D1::RectF(38.0f, 100.0f, 94.0f, 122.0f), m_brushSolid.Get());
+    }
+
+    std::wstring displayTitle = (m_lyricsState.hasTrack && !m_lyricsState.title.empty())
+        ? m_lyricsState.title
+        : L"No active media";
+    std::wstring displayArtist = (m_lyricsState.hasTrack && !m_lyricsState.artist.empty())
+        ? m_lyricsState.artist
+        : L"Play audio in Spotify, Apple Music, or browser";
+    std::wstring displayProvider = m_lyricsState.providerLabel.empty()
+        ? L"Waiting for Resonance sync"
+        : m_lyricsState.providerLabel;
+
+    m_brushSolid->SetColor(D2D1::ColorF(0.98f, 0.98f, 1.0f, 1.0f));
+    m_renderTarget->DrawText(
+        displayTitle.c_str(), static_cast<UINT32>(displayTitle.size()),
+        m_tfTrackTitle.Get(), D2D1::RectF(108.0f, 81.0f, 402.0f, 102.0f), m_brushSolid.Get()
+    );
+
+    m_brushSolid->SetColor(D2D1::ColorF(0.68f, 0.70f, 0.77f, 1.0f));
+    m_renderTarget->DrawText(
+        displayArtist.c_str(), static_cast<UINT32>(displayArtist.size()),
+        m_tfTrackMeta.Get(), D2D1::RectF(108.0f, 103.0f, 402.0f, 121.0f), m_brushSolid.Get()
+    );
+
+    // Status indicator dot: emerald when Ready/Instrumental, amber when Loading, slate otherwise
+    if (m_lyricsState.lyricsStatus == 2 || m_lyricsState.lyricsStatus == 3)
+    {
+        m_brushSolid->SetColor(D2D1::ColorF(0.133f, 0.773f, 0.369f, 1.0f));
+    }
+    else if (m_lyricsState.lyricsStatus == 1 || m_lyricsState.lyricsStatus == 6)
+    {
+        m_brushSolid->SetColor(D2D1::ColorF(0.96f, 0.62f, 0.04f, 1.0f));
+    }
+    else
+    {
+        m_brushSolid->SetColor(D2D1::ColorF(0.45f, 0.46f, 0.52f, 1.0f));
+    }
+    m_renderTarget->FillEllipse(D2D1::Ellipse(D2D1::Point2F(112.0f, 134.0f), 3.5f, 3.5f), m_brushSolid.Get());
+
+    m_brushSolid->SetColor(D2D1::ColorF(0.75f, 0.78f, 0.85f, 1.0f));
+    m_renderTarget->DrawText(
+        displayProvider.c_str(), static_cast<UINT32>(displayProvider.size()),
+        m_tfTrackMeta.Get(), D2D1::RectF(122.0f, 125.0f, 402.0f, 143.0f), m_brushSolid.Get()
+    );
+
+    // Section B: Lyrics Animation Selector (Classic only for Phase 2C.0, extensible registry array)
+    m_brushSolid->SetColor(D2D1::ColorF(0.58f, 0.60f, 0.68f, 1.0f));
+    m_renderTarget->DrawText(L"LYRICS ANIMATION", 16, m_tfSmall.Get(), D2D1::RectF(24.0f, 174.0f, 320.0f, 192.0f), m_brushSolid.Get());
+
+    struct StyleOption
+    {
+        settings::LyricsStyle style;
+        const wchar_t* label;
+    };
+    static constexpr StyleOption kStyleOptions[] = {
+        { settings::LyricsStyle::Classic, L"Classic" }
+    };
+
+    const float styleBtnW = 124.0f;
+    const float styleBtnH = 34.0f;
+    const float styleGap = 10.0f;
+    for (size_t i = 0; i < std::size(kStyleOptions); ++i)
+    {
+        float bx = 24.0f + static_cast<float>(i) * (styleBtnW + styleGap);
+        float by = 198.0f;
+        bool active = (m_config->lyricsStyle == kStyleOptions[i].style);
+        D2D1_ROUNDED_RECT styleRect = D2D1::RoundedRect(D2D1::RectF(bx, by, bx + styleBtnW, by + styleBtnH), 7.0f, 7.0f);
+
+        m_brushSolid->SetColor(active ? D2D1::ColorF(0.24f, 0.25f, 0.31f, 1.0f) : D2D1::ColorF(0.13f, 0.13f, 0.16f, 1.0f));
+        m_renderTarget->FillRoundedRectangle(&styleRect, m_brushSolid.Get());
+        m_brushSolid->SetColor(active ? D2D1::ColorF(0.35f, 0.62f, 0.95f, 0.70f) : D2D1::ColorF(0.20f, 0.21f, 0.26f, 1.0f));
+        m_renderTarget->DrawRoundedRectangle(&styleRect, m_brushSolid.Get(), 1.0f);
+
+        m_brushSolid->SetColor(active ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f) : D2D1::ColorF(0.65f, 0.67f, 0.74f, 1.0f));
+        m_renderTarget->DrawText(
+            kStyleOptions[i].label,
+            static_cast<UINT32>(wcslen(kStyleOptions[i].label)),
+            m_tfLabelCenter.Get(),
+            D2D1::RectF(bx, by + 8.0f, bx + styleBtnW, by + 26.0f),
+            m_brushSolid.Get()
+        );
+    }
+
+    const wchar_t* classicSub = L"Discrete sync · Zero animation";
+    m_brushSolid->SetColor(D2D1::ColorF(0.45f, 0.47f, 0.55f, 1.0f));
+    m_renderTarget->DrawText(classicSub, static_cast<UINT32>(wcslen(classicSub)), m_tfSmall.Get(), D2D1::RectF(158.0f, 207.0f, 416.0f, 226.0f), m_brushSolid.Get());
+
+    // Section C: Timing Sync
+    m_brushSolid->SetColor(D2D1::ColorF(0.58f, 0.60f, 0.68f, 1.0f));
+    m_renderTarget->DrawText(L"TIMING SYNC", 11, m_tfSmall.Get(), D2D1::RectF(24.0f, 260.0f, 280.0f, 278.0f), m_brushSolid.Get());
+
+    wchar_t offsetBuf[32] = {};
+    double offsetSec = static_cast<double>(m_config->lyricsOffsetMs) / 1000.0;
+    swprintf_s(offsetBuf, L"%+.2fs", offsetSec);
+    m_brushSolid->SetColor(D2D1::ColorF(0.95f, 0.96f, 1.0f, 1.0f));
+    m_renderTarget->DrawText(offsetBuf, static_cast<UINT32>(wcslen(offsetBuf)), m_tfMono.Get(), D2D1::RectF(332.0f, 259.0f, 416.0f, 278.0f), m_brushSolid.Get());
+
+    static constexpr const wchar_t* kOffsetLabels[5] = { L"-0.5s", L"-0.1s", L"0.0s", L"+0.1s", L"+0.5s" };
+    const float btnW = 72.0f;
+    const float btnGap = 8.0f;
+    const float btnY = 286.0f;
+    const float btnH = 36.0f;
+    for (int i = 0; i < 5; ++i)
+    {
+        float bx = 24.0f + static_cast<float>(i) * (btnW + btnGap);
+        bool isReset = (i == 2);
+        D2D1_ROUNDED_RECT rBtn = D2D1::RoundedRect(D2D1::RectF(bx, btnY, bx + btnW, btnY + btnH), 7.0f, 7.0f);
+        m_brushSolid->SetColor(isReset ? D2D1::ColorF(0.18f, 0.19f, 0.24f, 1.0f) : D2D1::ColorF(0.14f, 0.15f, 0.19f, 1.0f));
+        m_renderTarget->FillRoundedRectangle(&rBtn, m_brushSolid.Get());
+        m_brushSolid->SetColor(D2D1::ColorF(0.24f, 0.25f, 0.30f, 1.0f));
+        m_renderTarget->DrawRoundedRectangle(&rBtn, m_brushSolid.Get(), 1.0f);
+
+        m_brushSolid->SetColor(D2D1::ColorF(0.92f, 0.94f, 0.98f, 1.0f));
+        m_renderTarget->DrawText(kOffsetLabels[i], static_cast<UINT32>(wcslen(kOffsetLabels[i])), m_tfLabelCenter.Get(), D2D1::RectF(bx, btnY + 9.0f, bx + btnW, btnY + 27.0f), m_brushSolid.Get());
+    }
+
+    const wchar_t* syncSub = L"Positive advances lyrics earlier · Negative delays lyrics";
+    m_brushSolid->SetColor(D2D1::ColorF(0.45f, 0.47f, 0.55f, 1.0f));
+    m_renderTarget->DrawText(syncSub, static_cast<UINT32>(wcslen(syncSub)), m_tfSmall.Get(), D2D1::RectF(24.0f, 332.0f, 416.0f, 350.0f), m_brushSolid.Get());
+}
+
 void LightingStudioWindow::Render()
 {
     if (!CreateDeviceResources() || !m_config) return;
 
     m_renderTarget->BeginDraw();
+    m_renderTarget->SetTransform(D2D1::Matrix3x2F::Identity());
 
     // Dark charcoal foundation background
     m_renderTarget->Clear(D2D1::ColorF(0.090f, 0.090f, 0.105f, 1.0f)); // #17171B
 
-    // Header Typography
+    // Left Column: Lyrics Studio
+    RenderLyricsSection();
+
+    // Subtle Center Vertical Divider
+    m_brushSolid->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.08f));
+    m_renderTarget->DrawLine(D2D1::Point2F(RIGHT_COL_X, 14.0f), D2D1::Point2F(RIGHT_COL_X, DESIGN_HEIGHT - 14.0f), m_brushSolid.Get(), 1.0f);
+
+    // Right Column: Lighting Studio (translated cleanly by RIGHT_COL_X = 440.0f)
+    m_renderTarget->SetTransform(D2D1::Matrix3x2F::Translation(RIGHT_COL_X, 0.0f));
+
+    // Header Typography + Edge Lighting master toggle
     m_brushSolid->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
-    m_renderTarget->DrawText(L"Lighting Studio", 15, m_tfHeader.Get(), D2D1::RectF(24.0f, 14.0f, 416.0f, 34.0f), m_brushSolid.Get());
+    m_renderTarget->DrawText(L"Lighting Studio", 15, m_tfHeader.Get(), D2D1::RectF(24.0f, 14.0f, 344.0f, 34.0f), m_brushSolid.Get());
 
     m_brushSolid->SetColor(D2D1::ColorF(0.55f, 0.55f, 0.60f, 1.0f));
     const wchar_t* subTitle = (m_currentSection == 0) ? L"Customize your plasma lighting" : L"Media card material and color appearance";
-    m_renderTarget->DrawText(subTitle, static_cast<UINT32>(wcslen(subTitle)), m_tfSubheader.Get(), D2D1::RectF(24.0f, 34.0f, 416.0f, 50.0f), m_brushSolid.Get());
+    m_renderTarget->DrawText(subTitle, static_cast<UINT32>(wcslen(subTitle)), m_tfSubheader.Get(), D2D1::RectF(24.0f, 34.0f, 344.0f, 50.0f), m_brushSolid.Get());
+
+    RenderToggleSwitch(364.0f, 18.0f, m_config->edgeLightingEnabled);
 
     // Top Section Tabs: [ Plasma Lighting ] [ Media Card ]
     D2D1_ROUNDED_RECT tabTrack = D2D1::RoundedRect(D2D1::RectF(24.0f, 52.0f, 416.0f, 84.0f), 7.0f, 7.0f);
@@ -438,6 +753,8 @@ void LightingStudioWindow::Render()
     {
         RenderMediaCardSection();
     }
+
+    m_renderTarget->SetTransform(D2D1::Matrix3x2F::Identity());
 
     HRESULT hr = m_renderTarget->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET)
@@ -1282,11 +1599,312 @@ void LightingStudioWindow::ResetDefaults()
 {
     if (!m_config) return;
 
-    auto savedMediaCard = m_config->mediaCard;
+    auto savedMediaCard     = m_config->mediaCard;
+    bool savedLyricsOn      = m_config->lyricsEnabled;
+    auto savedLyricsStyle   = m_config->lyricsStyle;
+    int  savedLyricsOffset  = m_config->lyricsOffsetMs;
+    bool prevEdgeOn         = m_config->edgeLightingEnabled;
+
     *m_config = settings::LightingConfig();
-    m_config->mediaCard = savedMediaCard;
+    m_config->mediaCard      = savedMediaCard;
+    m_config->lyricsEnabled  = savedLyricsOn;
+    m_config->lyricsStyle    = savedLyricsStyle;
+    m_config->lyricsOffsetMs = savedLyricsOffset;
+
+    if (m_config->edgeLightingEnabled != prevEdgeOn && m_onEdgeLightingToggled)
+    {
+        m_onEdgeLightingToggled(m_config->edgeLightingEnabled);
+    }
     NotifyChanged();
     InvalidateRect(m_hWnd, nullptr, FALSE);
+}
+
+void LightingStudioWindow::AdjustLyricsOffsetMs(int deltaMs)
+{
+    if (!m_config) return;
+    m_config->lyricsOffsetMs = std::clamp(m_config->lyricsOffsetMs + deltaMs, -60000, 60000);
+    if (m_onLyricsOffsetChanged)
+    {
+        m_onLyricsOffsetChanged(m_config->lyricsOffsetMs);
+    }
+    NotifyChanged();
+    if (m_hWnd) InvalidateRect(m_hWnd, nullptr, FALSE);
+}
+
+void LightingStudioWindow::ResetLyricsOffsetMs()
+{
+    if (!m_config) return;
+    m_config->lyricsOffsetMs = 0;
+    if (m_onLyricsOffsetChanged)
+    {
+        m_onLyricsOffsetChanged(0);
+    }
+    NotifyChanged();
+    if (m_hWnd) InvalidateRect(m_hWnd, nullptr, FALSE);
+}
+
+void LightingStudioWindow::ToggleLyricsEnabled()
+{
+    if (!m_config) return;
+    m_config->lyricsEnabled = !m_config->lyricsEnabled;
+    if (m_onLyricsToggled)
+    {
+        m_onLyricsToggled(m_config->lyricsEnabled);
+    }
+    NotifyChanged();
+    if (m_hWnd) InvalidateRect(m_hWnd, nullptr, FALSE);
+}
+
+void LightingStudioWindow::ToggleEdgeLightingEnabled()
+{
+    if (!m_config) return;
+    m_config->edgeLightingEnabled = !m_config->edgeLightingEnabled;
+    if (m_onEdgeLightingToggled)
+    {
+        m_onEdgeLightingToggled(m_config->edgeLightingEnabled);
+    }
+    NotifyChanged();
+    if (m_hWnd) InvalidateRect(m_hWnd, nullptr, FALSE);
+}
+
+bool LightingStudioWindow::IsLeftColumnHandCursor(float x, float y) const
+{
+    // Master Lyrics toggle switch
+    if (x >= 364.0f && x <= 416.0f && y >= 18.0f && y <= 42.0f) return true;
+    // Classic style selector pill
+    if (x >= 24.0f && x <= 148.0f && y >= 198.0f && y <= 232.0f) return true;
+    // Timing sync 5 buttons (-0.5s, -0.1s, 0.0s, +0.1s, +0.5s)
+    if (y >= 286.0f && y <= 322.0f && x >= 24.0f && x <= 416.0f)
+    {
+        float local = x - 24.0f;
+        int idx = static_cast<int>(local / 80.0f);
+        float rem = local - static_cast<float>(idx) * 80.0f;
+        if (idx >= 0 && idx < 5 && rem <= 72.0f) return true;
+    }
+    return false;
+}
+
+bool LightingStudioWindow::IsRightColumnHandCursor(float lx, float cy) const
+{
+    // Master Edge Lighting toggle switch
+    if (lx >= 364.0f && lx <= 416.0f && cy >= 18.0f && cy <= 42.0f) return true;
+    // Section Tabs
+    if (cy >= 52.0f && cy <= 84.0f && lx >= 24.0f && lx <= 416.0f) return true;
+
+    if (m_currentSection == 0)
+    {
+        if (cy >= 92.0f && cy <= 122.0f && lx >= 24.0f && lx <= 416.0f) return true;
+        if (cy >= 128.0f && cy <= 170.0f)
+        {
+            if (m_config && m_config->colorSource == settings::ColorSourceMode::Mixed && lx >= 24.0f && lx <= 416.0f) return true;
+            if (m_config && m_config->colorSource == settings::ColorSourceMode::Solid && lx >= 140.0f && lx <= 300.0f) return true;
+        }
+        if (m_config && m_config->colorSource != settings::ColorSourceMode::Artwork)
+        {
+            if (std::hypot(lx - WHEEL_CENTER_X, cy - WHEEL_CENTER_Y) <= WHEEL_RADIUS + 6.0f) return true;
+            if (cy >= 310.0f && cy <= 330.0f && lx >= 95.0f && lx <= 345.0f) return true;
+        }
+        if (cy >= 368.0f && cy <= 496.0f && lx >= 32.0f && lx <= 408.0f) return true;
+    }
+    else if (m_currentSection == 1)
+    {
+        if (cy >= 110.0f && cy <= 142.0f && lx >= 24.0f && lx <= 416.0f) return true;
+        if (m_config && m_config->mediaCard.material == settings::CardMaterial::Solid)
+        {
+            if (cy >= 168.0f && cy <= 200.0f && lx >= 24.0f && lx <= 416.0f) return true;
+            if (m_config->mediaCard.solidColorMode == settings::SolidColorMode::MixCustom)
+            {
+                if (cy >= 206.0f && cy <= 248.0f && lx >= 24.0f && lx <= 416.0f) return true;
+                if (std::hypot(lx - WHEEL_CENTER_X, cy - CARD_WHEEL_CENTER_Y) <= CARD_WHEEL_RADIUS + 6.0f) return true;
+                if (cy >= 390.0f && cy <= 410.0f && lx >= 95.0f && lx <= 345.0f) return true;
+            }
+        }
+    }
+
+    if (cy >= 566.0f && cy <= 610.0f && ((lx >= 24.0f && lx <= 160.0f) || (lx >= 326.0f && lx <= 416.0f)))
+    {
+        return true;
+    }
+    return false;
+}
+
+bool LightingStudioWindow::HandleLeftColumnClick(float x, float y)
+{
+    if (!m_config) return false;
+
+    // Master Lyrics ON/OFF toggle
+    if (x >= 364.0f && x <= 416.0f && y >= 18.0f && y <= 42.0f)
+    {
+        ToggleLyricsEnabled();
+        return true;
+    }
+
+    // Lyrics Animation style selector: Classic
+    if (x >= 24.0f && x <= 148.0f && y >= 198.0f && y <= 232.0f)
+    {
+        m_config->lyricsStyle = settings::LyricsStyle::Classic;
+        if (m_onLyricsStyleChanged) m_onLyricsStyleChanged(m_config->lyricsStyle);
+        NotifyChanged();
+        InvalidateRect(m_hWnd, nullptr, FALSE);
+        return true;
+    }
+
+    // Timing Sync 5 buttons
+    if (y >= 286.0f && y <= 322.0f && x >= 24.0f && x <= 416.0f)
+    {
+        float local = x - 24.0f;
+        int idx = static_cast<int>(local / 80.0f);
+        float rem = local - static_cast<float>(idx) * 80.0f;
+        if (idx >= 0 && idx < 5 && rem <= 72.0f)
+        {
+            static constexpr int kDeltas[5] = { -500, -100, 0, 100, 500 };
+            if (idx == 2)
+            {
+                ResetLyricsOffsetMs();
+            }
+            else
+            {
+                AdjustLyricsOffsetMs(kDeltas[idx]);
+            }
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool LightingStudioWindow::HandleRightColumnClick(float lx, float y)
+{
+    // Master Edge Lighting ON/OFF toggle
+    if (lx >= 364.0f && lx <= 416.0f && y >= 18.0f && y <= 42.0f)
+    {
+        ToggleEdgeLightingEnabled();
+        return true;
+    }
+
+    // Section Tabs
+    if (y >= 52.0f && y <= 84.0f && lx >= 24.0f && lx <= 416.0f)
+    {
+        if (lx < 220.0f) SetActiveSection(0);
+        else SetActiveSection(1);
+        return true;
+    }
+
+    if (m_currentSection == 0)
+    {
+        if (y >= 92.0f && y <= 122.0f && lx >= 24.0f && lx <= 416.0f && m_config)
+        {
+            if (lx < 155.0f) m_config->colorSource = settings::ColorSourceMode::Artwork;
+            else if (lx < 285.0f) m_config->colorSource = settings::ColorSourceMode::Mixed;
+            else m_config->colorSource = settings::ColorSourceMode::Solid;
+            NotifyChanged();
+            InvalidateRect(m_hWnd, nullptr, FALSE);
+            return true;
+        }
+
+        if (y >= 128.0f && y <= 170.0f && m_config)
+        {
+            if (m_config->colorSource == settings::ColorSourceMode::Mixed)
+            {
+                if (lx >= 24.0f && lx <= 148.0f)       { SelectColorSlot(0); return true; }
+                else if (lx >= 158.0f && lx <= 282.0f) { SelectColorSlot(1); return true; }
+                else if (lx >= 292.0f && lx <= 416.0f) { SelectColorSlot(2); return true; }
+            }
+            else if (m_config->colorSource == settings::ColorSourceMode::Solid)
+            {
+                if (lx >= 140.0f && lx <= 300.0f)      { SelectColorSlot(0); return true; }
+            }
+        }
+
+        if (m_config && m_config->colorSource != settings::ColorSourceMode::Artwork)
+        {
+            if (std::hypot(lx - WHEEL_CENTER_X, y - WHEEL_CENTER_Y) <= WHEEL_RADIUS + 8.0f)
+            {
+                m_dragState = DragState::ColorWheel;
+                UpdateColorFromWheel(lx, y);
+                return true;
+            }
+            if (y >= 310.0f && y <= 330.0f && lx >= 95.0f && lx <= 345.0f)
+            {
+                m_dragState = DragState::BrightnessSlider;
+                UpdateBrightnessFromSlider(lx);
+                return true;
+            }
+        }
+
+        if (lx >= 32.0f && lx <= 408.0f)
+        {
+            if (y >= 384.0f && y <= 408.0f)      { m_dragState = DragState::ThicknessSlider; UpdateAppearanceSlider(0, lx); return true; }
+            else if (y >= 426.0f && y <= 450.0f) { m_dragState = DragState::GlowSlider;      UpdateAppearanceSlider(1, lx); return true; }
+            else if (y >= 468.0f && y <= 492.0f) { m_dragState = DragState::SpeedSlider;     UpdateAppearanceSlider(2, lx); return true; }
+        }
+
+        if (y >= 566.0f && y <= 610.0f && lx >= 24.0f && lx <= 160.0f)
+        {
+            ResetDefaults();
+            return true;
+        }
+    }
+    else if (m_currentSection == 1)
+    {
+        if (y >= 110.0f && y <= 142.0f && lx >= 24.0f && lx <= 416.0f && m_config)
+        {
+            if (lx < 152.0f)      m_config->mediaCard.material = settings::CardMaterial::Solid;
+            else if (lx < 284.0f) m_config->mediaCard.material = settings::CardMaterial::LiquidGlass;
+            else                  m_config->mediaCard.material = settings::CardMaterial::Glassmorphism;
+            NotifyChanged();
+            InvalidateRect(m_hWnd, nullptr, FALSE);
+            return true;
+        }
+
+        if (m_config && m_config->mediaCard.material == settings::CardMaterial::Solid)
+        {
+            if (y >= 168.0f && y <= 200.0f && lx >= 24.0f && lx <= 416.0f)
+            {
+                if (lx < 220.0f) m_config->mediaCard.solidColorMode = settings::SolidColorMode::DynamicArtwork;
+                else m_config->mediaCard.solidColorMode = settings::SolidColorMode::MixCustom;
+                NotifyChanged();
+                InvalidateRect(m_hWnd, nullptr, FALSE);
+                return true;
+            }
+
+            if (m_config->mediaCard.solidColorMode == settings::SolidColorMode::MixCustom)
+            {
+                if (y >= 206.0f && y <= 248.0f)
+                {
+                    if (lx >= 24.0f && lx <= 148.0f)       { SelectCardColorSlot(0); return true; }
+                    else if (lx >= 158.0f && lx <= 282.0f) { SelectCardColorSlot(1); return true; }
+                    else if (lx >= 292.0f && lx <= 416.0f) { SelectCardColorSlot(2); return true; }
+                }
+                if (std::hypot(lx - WHEEL_CENTER_X, y - CARD_WHEEL_CENTER_Y) <= CARD_WHEEL_RADIUS + 8.0f)
+                {
+                    m_dragState = DragState::ColorWheel;
+                    UpdateColorFromWheel(lx, y);
+                    return true;
+                }
+                if (y >= 390.0f && y <= 410.0f && lx >= 95.0f && lx <= 345.0f)
+                {
+                    m_dragState = DragState::BrightnessSlider;
+                    UpdateBrightnessFromSlider(lx);
+                    return true;
+                }
+            }
+        }
+
+        if (y >= 566.0f && y <= 610.0f && lx >= 24.0f && lx <= 160.0f)
+        {
+            ResetMediaCardDefaults();
+            return true;
+        }
+    }
+
+    if (y >= 566.0f && y <= 610.0f && lx >= 326.0f && lx <= 416.0f)
+    {
+        Hide();
+        return true;
+    }
+
+    return false;
 }
 
 void LightingStudioWindow::NotifyChanged()
@@ -1381,96 +1999,11 @@ LRESULT LightingStudioWindow::HandleMessage(HWND hWnd, UINT uMsg, WPARAM wParam,
         float cx = static_cast<float>(pt.x) * 96.0f / dpiX;
         float cy = static_cast<float>(pt.y) * 96.0f / dpiY;
 
-        bool isHand = false;
+        bool isHand = (cx < RIGHT_COL_X)
+            ? IsLeftColumnHandCursor(cx, cy)
+            : IsRightColumnHandCursor(cx - RIGHT_COL_X, cy);
 
-        // Section Tabs
-        if (cy >= 52.0f && cy <= 84.0f && cx >= 24.0f && cx <= 416.0f)
-        {
-            isHand = true;
-        }
-        else if (m_currentSection == 0)
-        {
-            // Plasma 3-mode toggle
-            if (cy >= 92.0f && cy <= 122.0f && cx >= 24.0f && cx <= 416.0f)
-            {
-                isHand = true;
-            }
-            // Slots
-            else if (cy >= 128.0f && cy <= 170.0f)
-            {
-                if (m_config && m_config->colorSource == settings::ColorSourceMode::Mixed && cx >= 24.0f && cx <= 416.0f)
-                {
-                    isHand = true;
-                }
-                else if (m_config && m_config->colorSource == settings::ColorSourceMode::Solid && cx >= 140.0f && cx <= 300.0f)
-                {
-                    isHand = true;
-                }
-            }
-            // Wheel & Brightness Slider
-            else if (m_config && m_config->colorSource != settings::ColorSourceMode::Artwork)
-            {
-                if (std::hypot(cx - WHEEL_CENTER_X, cy - WHEEL_CENTER_Y) <= WHEEL_RADIUS + 6.0f)
-                {
-                    isHand = true;
-                }
-                else if (cy >= 310.0f && cy <= 330.0f && cx >= 95.0f && cx <= 345.0f)
-                {
-                    isHand = true;
-                }
-            }
-            // Appearance sliders
-            if (!isHand && cy >= 368.0f && cy <= 496.0f && cx >= 32.0f && cx <= 408.0f)
-            {
-                isHand = true;
-            }
-        }
-        else if (m_currentSection == 1)
-        {
-            // Material selector (Solid, Liquid Glass, Glassmorphism)
-            if (cy >= 110.0f && cy <= 142.0f && cx >= 24.0f && cx <= 416.0f)
-            {
-                isHand = true;
-            }
-            // If Solid:
-            else if (m_config && m_config->mediaCard.material == settings::CardMaterial::Solid)
-            {
-                // Mode selector
-                if (cy >= 168.0f && cy <= 200.0f && cx >= 24.0f && cx <= 416.0f)
-                {
-                    isHand = true;
-                }
-                // Custom color slots
-                else if (m_config->mediaCard.solidColorMode == settings::SolidColorMode::MixCustom)
-                {
-                    if (cy >= 206.0f && cy <= 248.0f && cx >= 24.0f && cx <= 416.0f)
-                    {
-                        isHand = true;
-                    }
-                    else if (std::hypot(cx - WHEEL_CENTER_X, cy - CARD_WHEEL_CENTER_Y) <= CARD_WHEEL_RADIUS + 6.0f)
-                    {
-                        isHand = true;
-                    }
-                    else if (cy >= 390.0f && cy <= 410.0f && cx >= 95.0f && cx <= 345.0f)
-                    {
-                        isHand = true;
-                    }
-                }
-            }
-        }
-
-        // Bottom Actions (Reset Defaults / Close)
-        if (!isHand && cy >= 566.0f && cy <= 610.0f && ((cx >= 24.0f && cx <= 160.0f) || (cx >= 326.0f && cx <= 416.0f)))
-        {
-            isHand = true;
-        }
-
-        if (isHand)
-        {
-            SetCursor(LoadCursor(nullptr, IDC_HAND));
-            return TRUE;
-        }
-        SetCursor(LoadCursor(nullptr, IDC_ARROW));
+        SetCursor(LoadCursor(nullptr, isHand ? IDC_HAND : IDC_ARROW));
         return TRUE;
     }
 
@@ -1481,179 +2014,16 @@ LRESULT LightingStudioWindow::HandleMessage(HWND hWnd, UINT uMsg, WPARAM wParam,
 
         SetCapture(hWnd);
 
-        // Section Tabs
-        if (y >= 52.0f && y <= 84.0f && x >= 24.0f && x <= 416.0f)
+        bool handled = (x < RIGHT_COL_X)
+            ? HandleLeftColumnClick(x, y)
+            : HandleRightColumnClick(x - RIGHT_COL_X, y);
+        if (handled)
         {
-            if (x < 220.0f) SetActiveSection(0);
-            else SetActiveSection(1);
             return 0;
         }
 
-        if (m_currentSection == 0)
-        {
-            // 1. Color Source Mode Toggle (Artwork, Mixed, Solid)
-            if (y >= 92.0f && y <= 122.0f && x >= 24.0f && x <= 416.0f)
-            {
-                if (m_config)
-                {
-                    if (x < 155.0f) m_config->colorSource = settings::ColorSourceMode::Artwork;
-                    else if (x < 285.0f) m_config->colorSource = settings::ColorSourceMode::Mixed;
-                    else m_config->colorSource = settings::ColorSourceMode::Solid;
-                    NotifyChanged();
-                    InvalidateRect(hWnd, nullptr, FALSE);
-                }
-                return 0;
-            }
-
-            // 2. Custom Color Slots
-            if (y >= 128.0f && y <= 170.0f && m_config)
-            {
-                if (m_config->colorSource == settings::ColorSourceMode::Mixed)
-                {
-                    if (x >= 24.0f && x <= 148.0f)       { SelectColorSlot(0); return 0; }
-                    else if (x >= 158.0f && x <= 282.0f) { SelectColorSlot(1); return 0; }
-                    else if (x >= 292.0f && x <= 416.0f) { SelectColorSlot(2); return 0; }
-                }
-                else if (m_config->colorSource == settings::ColorSourceMode::Solid)
-                {
-                    if (x >= 140.0f && x <= 300.0f)      { SelectColorSlot(0); return 0; }
-                }
-            }
-
-            // 3. Color Wheel & Brightness Slider
-            if (m_config && m_config->colorSource != settings::ColorSourceMode::Artwork)
-            {
-                float distToWheel = std::hypot(x - WHEEL_CENTER_X, y - WHEEL_CENTER_Y);
-                if (distToWheel <= WHEEL_RADIUS + 8.0f)
-                {
-                    m_dragState = DragState::ColorWheel;
-                    UpdateColorFromWheel(x, y);
-                    return 0;
-                }
-
-                if (y >= 310.0f && y <= 330.0f && x >= 95.0f && x <= 345.0f)
-                {
-                    m_dragState = DragState::BrightnessSlider;
-                    UpdateBrightnessFromSlider(x);
-                    return 0;
-                }
-            }
-
-            // 4. Appearance Sliders (Thickness, Glow, Speed)
-            if (x >= 32.0f && x <= 408.0f)
-            {
-                if (y >= 384.0f && y <= 408.0f)
-                {
-                    m_dragState = DragState::ThicknessSlider;
-                    UpdateAppearanceSlider(0, x);
-                    return 0;
-                }
-                else if (y >= 426.0f && y <= 450.0f)
-                {
-                    m_dragState = DragState::GlowSlider;
-                    UpdateAppearanceSlider(1, x);
-                    return 0;
-                }
-                else if (y >= 468.0f && y <= 492.0f)
-                {
-                    m_dragState = DragState::SpeedSlider;
-                    UpdateAppearanceSlider(2, x);
-                    return 0;
-                }
-            }
-
-            // 5. Reset Defaults (Plasma)
-            if (y >= 566.0f && y <= 610.0f && x >= 24.0f && x <= 160.0f)
-            {
-                ResetDefaults();
-                return 0;
-            }
-        }
-        else if (m_currentSection == 1)
-        {
-            // Material selection
-            if (y >= 110.0f && y <= 142.0f && x >= 24.0f && x <= 416.0f)
-            {
-                if (m_config)
-                {
-                    if (x < 152.0f)
-                    {
-                        m_config->mediaCard.material = settings::CardMaterial::Solid;
-                    }
-                    else if (x < 284.0f)
-                    {
-                        m_config->mediaCard.material = settings::CardMaterial::LiquidGlass;
-                    }
-                    else
-                    {
-                        m_config->mediaCard.material = settings::CardMaterial::Glassmorphism;
-                    }
-                    NotifyChanged();
-                    InvalidateRect(hWnd, nullptr, FALSE);
-                }
-                return 0;
-            }
-
-            // If Solid:
-            if (m_config && m_config->mediaCard.material == settings::CardMaterial::Solid)
-            {
-                // Mode selector
-                if (y >= 168.0f && y <= 200.0f && x >= 24.0f && x <= 416.0f)
-                {
-                    if (x < 220.0f) m_config->mediaCard.solidColorMode = settings::SolidColorMode::DynamicArtwork;
-                    else m_config->mediaCard.solidColorMode = settings::SolidColorMode::MixCustom;
-                    NotifyChanged();
-                    InvalidateRect(hWnd, nullptr, FALSE);
-                    return 0;
-                }
-
-                // If Mix Custom:
-                if (m_config->mediaCard.solidColorMode == settings::SolidColorMode::MixCustom)
-                {
-                    // Slots
-                    if (y >= 206.0f && y <= 248.0f)
-                    {
-                        if (x >= 24.0f && x <= 148.0f)       { SelectCardColorSlot(0); return 0; }
-                        else if (x >= 158.0f && x <= 282.0f) { SelectCardColorSlot(1); return 0; }
-                        else if (x >= 292.0f && x <= 416.0f) { SelectCardColorSlot(2); return 0; }
-                    }
-
-                    // Wheel
-                    float distToWheel = std::hypot(x - WHEEL_CENTER_X, y - CARD_WHEEL_CENTER_Y);
-                    if (distToWheel <= CARD_WHEEL_RADIUS + 8.0f)
-                    {
-                        m_dragState = DragState::ColorWheel;
-                        UpdateColorFromWheel(x, y);
-                        return 0;
-                    }
-
-                    // Brightness slider
-                    if (y >= 390.0f && y <= 410.0f && x >= 95.0f && x <= 345.0f)
-                    {
-                        m_dragState = DragState::BrightnessSlider;
-                        UpdateBrightnessFromSlider(x);
-                        return 0;
-                    }
-                }
-            }
-
-            // Reset Defaults (Media Card)
-            if (y >= 566.0f && y <= 610.0f && x >= 24.0f && x <= 160.0f)
-            {
-                ResetMediaCardDefaults();
-                return 0;
-            }
-        }
-
-        // Close Button
-        if (y >= 566.0f && y <= 610.0f && x >= 326.0f && x <= 416.0f)
-        {
-            Hide();
-            return 0;
-        }
-
-        // Header / Window Dragging
-        if (y < 52.0f || y > 610.0f || (x > 345.0f && y >= 170.0f && y <= 360.0f) || (x < 95.0f && y >= 170.0f && y <= 360.0f))
+        // Allow dragging the unified Studio window from header or open background space
+        if (y < 52.0f || y > 350.0f || x < RIGHT_COL_X)
         {
             m_dragState = DragState::Window;
             POINT pt = {};
@@ -1672,6 +2042,7 @@ LRESULT LightingStudioWindow::HandleMessage(HWND hWnd, UINT uMsg, WPARAM wParam,
     {
         float x = 0.0f, y = 0.0f;
         ScreenPixelToDip(hWnd, lParam, x, y);
+        float lx = x - RIGHT_COL_X;
 
         if (m_dragState == DragState::Window)
         {
@@ -1683,27 +2054,27 @@ LRESULT LightingStudioWindow::HandleMessage(HWND hWnd, UINT uMsg, WPARAM wParam,
         }
         else if (m_dragState == DragState::ColorWheel)
         {
-            UpdateColorFromWheel(x, y);
+            UpdateColorFromWheel(lx, y);
             return 0;
         }
         else if (m_dragState == DragState::BrightnessSlider)
         {
-            UpdateBrightnessFromSlider(x);
+            UpdateBrightnessFromSlider(lx);
             return 0;
         }
         else if (m_dragState == DragState::ThicknessSlider)
         {
-            UpdateAppearanceSlider(0, x);
+            UpdateAppearanceSlider(0, lx);
             return 0;
         }
         else if (m_dragState == DragState::GlowSlider)
         {
-            UpdateAppearanceSlider(1, x);
+            UpdateAppearanceSlider(1, lx);
             return 0;
         }
         else if (m_dragState == DragState::SpeedSlider)
         {
-            UpdateAppearanceSlider(2, x);
+            UpdateAppearanceSlider(2, lx);
             return 0;
         }
         return 0;

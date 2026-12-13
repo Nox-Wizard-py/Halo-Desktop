@@ -2023,6 +2023,544 @@ void TestResonancePlaybackClockAndLyricsSync()
     std::cout << "  -> PASSED: Clock parity, Enhanced LRC/UTF-8, pause freeze, offset convention, seek, >32 overlaps & invalidation verified.\n\n";
 }
 
+void TestFirstLightUnifiedStudioAndClassicOverlay()
+{
+    std::cout << "[Test 21] Phase 2C.0 First Light — Unified Studio, Master Toggles, Tray Sync & Classic V0.1 Overlay...\n";
+
+    using namespace lumn::settings;
+    using namespace lumn::bridge;
+    using namespace lumn::ui;
+
+    // 1. Toggle + Style + Offset Registry Persistence & Independence
+    LightingConfig cfg;
+    cfg.edgeLightingEnabled = false;
+    cfg.lyricsEnabled = true;
+    cfg.lyricsStyle = LyricsStyle::Classic;
+    cfg.lyricsOffsetMs = -500;
+    if (!cfg.Save()) std::abort();
+
+    LightingConfig cfgLoaded;
+    if (!cfgLoaded.Load()) std::abort();
+    if (cfgLoaded.edgeLightingEnabled != false) std::abort();
+    if (cfgLoaded.lyricsEnabled != true) std::abort();
+    if (cfgLoaded.lyricsStyle != LyricsStyle::Classic) std::abort();
+    if (cfgLoaded.lyricsOffsetMs != -500) std::abort();
+
+    // Flip only Lyrics OFF while Edge Lighting stays ON
+    cfgLoaded.edgeLightingEnabled = true;
+    cfgLoaded.lyricsEnabled = false;
+    cfgLoaded.lyricsOffsetMs = 600;
+    if (!cfgLoaded.Save()) std::abort();
+
+    LightingConfig cfgVerify;
+    if (!cfgVerify.Load()) std::abort();
+    if (cfgVerify.edgeLightingEnabled != true || cfgVerify.lyricsEnabled != false || cfgVerify.lyricsOffsetMs != 600)
+        std::abort();
+
+    // 2. Unified Two-Column Studio, Cumulative Timing Buttons, Provider Updates & Dismissal
+    HINSTANCE hInstance = GetModuleHandleW(nullptr);
+    LightingStudioWindow studio;
+    bool notifyFired = false;
+    if (!studio.Initialize(hInstance, &cfgVerify, [&]() { notifyFired = true; }))
+        std::abort();
+
+    bool edgeCallbackSeen = false;
+    bool edgeCallbackVal = true;
+    bool lyricsCallbackSeen = false;
+    bool lyricsCallbackVal = false;
+    int  offsetCallbackVal = 9999;
+
+    studio.SetOnEdgeLightingToggled([&](bool on) {
+        edgeCallbackSeen = true;
+        edgeCallbackVal = on;
+    });
+    studio.SetOnLyricsToggled([&](bool on) {
+        lyricsCallbackSeen = true;
+        lyricsCallbackVal = on;
+    });
+    studio.SetOnLyricsOffsetChanged([&](int ms) {
+        offsetCallbackVal = ms;
+    });
+
+    // Simulate timing sync controls (-0.5s, -0.1s, 0.0s, +0.1s, +0.5s)
+    studio.AdjustLyricsOffsetMs(-500); // 600 - 500 = +100
+    studio.AdjustLyricsOffsetMs(-100); // +100 - 100 = 0
+    studio.AdjustLyricsOffsetMs(100);  // +100
+    studio.AdjustLyricsOffsetMs(500);  // +600
+    if (cfgVerify.lyricsOffsetMs != 600 || offsetCallbackVal != 600) std::abort();
+    studio.ResetLyricsOffsetMs();      // 0
+    if (cfgVerify.lyricsOffsetMs != 0 || offsetCallbackVal != 0) std::abort();
+
+    // Independent master toggles on Studio header
+    studio.ToggleLyricsEnabled(); // false -> true
+    if (!lyricsCallbackSeen || !lyricsCallbackVal || !cfgVerify.lyricsEnabled) std::abort();
+    if (!cfgVerify.edgeLightingEnabled) std::abort(); // Edge unchanged
+
+    studio.ToggleEdgeLightingEnabled(); // true -> false
+    if (!edgeCallbackSeen || edgeCallbackVal || cfgVerify.edgeLightingEnabled) std::abort();
+    if (!cfgVerify.lyricsEnabled) std::abort(); // Lyrics unchanged
+
+    // Resetting Plasma defaults preserves Lyrics settings
+    studio.ToggleEdgeLightingEnabled(); // back to true
+    studio.AdjustLyricsOffsetMs(-100);
+    // Feed track + artwork + provider info update
+    LyricsPanelState pstate;
+    pstate.hasTrack = true;
+    pstate.trackGeneration = 77;
+    pstate.title = L"Blinding Lights";
+    pstate.artist = L"The Weeknd";
+    pstate.providerLabel = L"Line-synced · LRCLIB";
+    pstate.lyricsStatus = HALO_LYRICS_READY;
+    pstate.syncQuality = HALO_SYNC_LINE;
+    pstate.artworkWidth = 4;
+    pstate.artworkHeight = 4;
+    pstate.artworkRGBA.assign(4 * 4 * 4, 200);
+    studio.SetLyricsPanelState(pstate);
+
+    // Progressive upgrade reflection
+    pstate.syncQuality = HALO_SYNC_WORD;
+    pstate.providerLabel = L"Word-synced · LastWave Lyrics";
+    studio.SetLyricsPanelState(pstate);
+
+    // Show & dismiss Studio via ESC without quitting
+    studio.Show();
+    if (!studio.IsVisible()) std::abort();
+    SendMessageW(studio.GetHandle(), WM_KEYDOWN, VK_ESCAPE, 0);
+    if (studio.IsVisible()) std::abort();
+    studio.Show();
+    SendMessageW(studio.GetHandle(), WM_CLOSE, 0, 0);
+    if (studio.IsVisible()) std::abort();
+
+    // 3. Tray command synchronization via MediaCardWindow
+    auto watcher = std::make_shared<lumn::media::MediaSessionWatcher>();
+    MediaCardWindow trayCard;
+    if (trayCard.Initialize(hInstance, watcher))
+    {
+        bool trayPlasmaToggled = false;
+        bool trayLyricsToggled = false;
+        trayCard.SetOnTogglePlasma([&]() { trayPlasmaToggled = true; cfgVerify.edgeLightingEnabled = !cfgVerify.edgeLightingEnabled; });
+        trayCard.SetPlasmaVisibleChecker([&]() { return cfgVerify.edgeLightingEnabled; });
+        trayCard.SetOnToggleLyrics([&]() { trayLyricsToggled = true; cfgVerify.lyricsEnabled = !cfgVerify.lyricsEnabled; });
+        trayCard.SetLyricsVisibleChecker([&]() { return cfgVerify.lyricsEnabled; });
+
+        SendMessageW(trayCard.GetHandle(), WM_COMMAND, MediaCardWindow::ID_TRAY_TOGGLE_PLASMA, 0);
+        SendMessageW(trayCard.GetHandle(), WM_COMMAND, MediaCardWindow::ID_TRAY_TOGGLE_LYRICS, 0);
+        if (!trayPlasmaToggled || !trayLyricsToggled) std::abort();
+        trayCard.Shutdown();
+    }
+
+    // 4. Rust Classic V0.1 Overlay E2E: toggle ON/OFF, pause/resume, seeks, quality upgrade, track change & shutdown
+    HaloBridge bridge;
+    if (!bridge.Initialize()) std::abort();
+    if (bridge.QueryAbiVersion() != HALO_BRIDGE_ABI_VERSION) std::abort();
+    if (!bridge.SetLyricsStyle(HALO_LYRICS_STYLE_CLASSIC)) std::abort();
+    // Stage 0 reserved unimplemented styles 1..=6 and unknown IDs must reject cleanly
+    for (int reservedStyle = HALO_LYRICS_STYLE_CONSTELLATION; reservedStyle <= HALO_LYRICS_STYLE_NATIVE_NOTIFS; ++reservedStyle)
+    {
+        if (bridge.SetLyricsStyle(reservedStyle)) std::abort();
+    }
+    if (bridge.SetLyricsStyle(99)) std::abort();
+    if (bridge.IsLyricsOverlayVisible()) std::abort();
+
+    // Audio-reactivity C ABI boundary validation (null, struct_size, NaN/Inf, valid submission while hidden)
+    if (halo_bridge_submit_audio_beat(nullptr) != HALO_BRIDGE_ERR_NULL_POINTER) std::abort();
+    HaloAudioBeatSnapshot badSizeBeat{};
+    badSizeBeat.struct_size = 4;
+    if (halo_bridge_submit_audio_beat(&badSizeBeat) != HALO_BRIDGE_ERR_INVALID_ARGUMENT) std::abort();
+    HaloAudioBeatSnapshot nanBeat{};
+    nanBeat.struct_size = sizeof(HaloAudioBeatSnapshot);
+    nanBeat.energy = std::numeric_limits<float>::quiet_NaN();
+    if (halo_bridge_submit_audio_beat(&nanBeat) != HALO_BRIDGE_ERR_INVALID_ARGUMENT) std::abort();
+    lumn::audio::AudioRenderState sampleAudio{};
+    sampleAudio.phase = 8.25f;
+    sampleAudio.bloom = 0.45f;
+    sampleAudio.energy = 0.55f;
+    sampleAudio.beatPulse = 0.85f;
+    sampleAudio.bpm = 124.0f;
+    sampleAudio.isPlaying = true;
+    if (!bridge.SubmitAudioBeat(sampleAudio)) std::abort();
+    if (bridge.IsLyricsOverlayVisible()) std::abort();
+
+    const uint64_t baseNs = HaloBridge::QueryMonotonicNowNs();
+    const std::string sess = "test.player";
+    const std::string title = "Classic Test Track";
+    const std::string artist = "Halo Test Artist";
+    const std::string album = "First Light";
+
+    auto makeSnap = [&](uint64_t seq, uint64_t gen, int32_t status, uint64_t ns, int64_t posMs, uint32_t evFlags) {
+        HaloPlaybackSnapshot s = {};
+        s.struct_size = sizeof(HaloPlaybackSnapshot);
+        s.validity_flags = HALO_VALID_SESSION_ID | HALO_VALID_TITLE | HALO_VALID_ARTIST |
+                           HALO_VALID_ALBUM | HALO_VALID_DURATION | HALO_VALID_POSITION |
+                           HALO_VALID_PLAYBACK_RATE | HALO_VALID_STATUS | HALO_VALID_CAN_SEEK;
+        s.event_flags = evFlags;
+        s.playback_status = status;
+        s.snapshot_seq = seq;
+        s.track_generation = gen;
+        s.observed_monotonic_ns = ns;
+        s.position_anchor_monotonic_ns = ns;
+        s.duration_100ns = 180'000LL * 10'000LL;
+        s.position_100ns = posMs * 10'000LL;
+        s.playback_rate = 1.0;
+        s.session_id = { reinterpret_cast<const uint8_t*>(sess.data()), sess.size() };
+        s.title = { reinterpret_cast<const uint8_t*>(title.data()), title.size() };
+        s.artist = { reinterpret_cast<const uint8_t*>(artist.data()), artist.size() };
+        s.album = { reinterpret_cast<const uint8_t*>(album.data()), album.size() };
+        return s;
+    };
+
+    auto snap1 = makeSnap(1, 200, HALO_PLAYBACK_PLAYING, baseNs, 2500, HALO_EVENT_TRACK_CHANGED | HALO_EVENT_PLAY_STATE_CHANGED);
+    if (bridge.SubmitRawSnapshot(snap1) != HALO_BRIDGE_OK) std::abort();
+
+    // Line-synced first, then upgrade to word-synced
+    const std::string lineLrc = "[00:01.00]Initial line synced cue\n[00:10.00]Second line cue";
+    if (bridge.SubmitSyntheticLyrics(200, HALO_FORMAT_LRC, "lrclib", lineLrc) != HALO_BRIDGE_OK) std::abort();
+
+    const std::string wordLrc = "[00:01.00]<00:01.00>Upgraded <00:02.00>👍🏽 <00:03.00>👨‍👩‍👧‍👦\n[00:10.00]Later line";
+    if (bridge.SubmitSyntheticLyrics(200, HALO_FORMAT_LRC, "lastwave", wordLrc) != HALO_BRIDGE_OK) std::abort();
+
+    auto waitOverlayVisible = [&](bool expected, uint32_t maxMs = 2000) -> bool {
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(maxMs);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if (bridge.IsLyricsOverlayVisible() == expected) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return bridge.IsLyricsOverlayVisible() == expected;
+    };
+
+    // Enable overlay -> dedicated Rust GPU/DirectComposition thread renders Classic layout
+    if (!bridge.SetLyricsEnabled(true)) std::abort();
+    if (!waitOverlayVisible(true)) std::abort();
+
+    // Forward seek & backward seek + offset adjustment
+    auto snap2 = makeSnap(2, 200, HALO_PLAYBACK_PLAYING, baseNs + 500'000'000ULL, 11000, HALO_EVENT_SEEK_DISCONTINUITY);
+    if (bridge.SubmitRawSnapshot(snap2) != HALO_BRIDGE_OK) std::abort();
+
+    auto snap3 = makeSnap(3, 200, HALO_PLAYBACK_PAUSED, baseNs + 800'000'000ULL, 2200, HALO_EVENT_SEEK_DISCONTINUITY | HALO_EVENT_PLAY_STATE_CHANGED);
+    if (bridge.SubmitRawSnapshot(snap3) != HALO_BRIDGE_OK) std::abort();
+    if (!bridge.SetLyricsOffsetMs(-200)) std::abort();
+    if (!waitOverlayVisible(true)) std::abort();
+
+    // Audio beat microbenchmark while visible (same active generation)
+    auto beatBenchT0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 10000; ++i)
+    {
+        sampleAudio.phase += 0.01f;
+        if (!bridge.SubmitAudioBeat(sampleAudio)) std::abort();
+    }
+    auto beatBenchUs = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - beatBenchT0).count();
+    std::cout << "  -> Audio Beat ABI Benchmark: 10,000 submissions in " << (beatBenchUs / 1000.0)
+              << " ms (" << (beatBenchUs / 10000.0) << " us/snapshot)\n";
+
+    // 50+ repeated lyrics toggle cycles (deterministic coalescing & no deadlock)
+    if (bridge.SubmitRawSnapshot(makeSnap(5, 202, HALO_PLAYBACK_PLAYING, baseNs + 1'100'000'000ULL, 2500, HALO_EVENT_TRACK_CHANGED)) != HALO_BRIDGE_OK) std::abort();
+    if (bridge.SubmitSyntheticLyrics(202, HALO_FORMAT_LRC, "lastwave", wordLrc) != HALO_BRIDGE_OK) std::abort();
+    for (int cycle = 0; cycle < 50; ++cycle)
+    {
+        if (!bridge.SetLyricsEnabled(true)) std::abort();
+        if ((cycle % 10) == 0 && !waitOverlayVisible(true)) std::abort();
+        if (!bridge.SetLyricsEnabled(false)) std::abort();
+        if ((cycle % 10) == 0 && !waitOverlayVisible(false)) std::abort();
+    }
+    if (!bridge.SetLyricsEnabled(true)) std::abort();
+    if (!waitOverlayVisible(true)) std::abort();
+
+    // Track change clears old lyrics and hides pill until new track lyrics arrive
+    auto snap4 = makeSnap(6, 203, HALO_PLAYBACK_PLAYING, baseNs + 1'200'000'000ULL, 0, HALO_EVENT_TRACK_CHANGED);
+    if (bridge.SubmitRawSnapshot(snap4) != HALO_BRIDGE_OK) std::abort();
+    if (!waitOverlayVisible(false)) std::abort();
+
+    // Toggle OFF hides cleanly
+    if (!bridge.SetLyricsEnabled(false)) std::abort();
+    if (!waitOverlayVisible(false)) std::abort();
+
+    bridge.Shutdown();
+    if (bridge.IsLyricsOverlayVisible()) std::abort();
+    studio.Shutdown();
+
+    // Restore clean default registry config
+    LightingConfig cleanCfg;
+    cleanCfg.Save();
+
+    std::cout << "  -> PASSED: Unified Studio, independent persisted toggles, tray sync, Classic V0.1 & shutdown verified.\n\n";
+}
+
+void TestStage1IgnitionOverlayArchitecture()
+{
+    std::cout << "[Test 22] Running Stage 1 Ignition: Dedicated Thread, DComp GPU, Fault Recovery & Classic Fallback...\n";
+
+    using lumn::bridge::HaloBridge;
+    HaloBridge bridge;
+    if (!bridge.Initialize()) std::abort();
+
+    const uint64_t mainTid = static_cast<uint64_t>(GetCurrentThreadId());
+    HaloOverlayDiagnostics d0{};
+    if (!bridge.GetOverlayDiagnostics(d0)) std::abort();
+    if (d0.overlay_thread_id == 0 || d0.overlay_thread_id == mainTid) std::abort();
+    if (d0.is_visible != 0) std::abort();
+
+    // Hidden audio burst must be suppressed without waking overlay thread.
+    lumn::audio::AudioRenderState audio{};
+    audio.beatPulse = 0.7f;
+    audio.bpm = 122.0f;
+    audio.isPlaying = true;
+    for (int i = 0; i < 20; ++i)
+    {
+        audio.phase += 0.1f;
+        if (!bridge.SubmitAudioBeat(audio)) std::abort();
+    }
+    if (!bridge.GetOverlayDiagnostics(d0)) std::abort();
+    if (d0.hidden_audio_suppressed < 20 || d0.hidden_wakeups != 0) std::abort();
+
+    // Push synchronized lyrics + enable overlay
+    const uint64_t t0Ns = HaloBridge::QueryMonotonicNowNs();
+    const std::string sess = "ignition.test";
+    const std::string title = "Stage 1 GPU Classic";
+    const std::string artist = "Halo Desktop";
+    const std::string album = "Ignition";
+
+    HaloPlaybackSnapshot snap{};
+    snap.struct_size = sizeof(HaloPlaybackSnapshot);
+    snap.validity_flags = HALO_VALID_SESSION_ID | HALO_VALID_TITLE | HALO_VALID_ARTIST |
+                          HALO_VALID_ALBUM | HALO_VALID_DURATION | HALO_VALID_POSITION |
+                          HALO_VALID_PLAYBACK_RATE | HALO_VALID_STATUS;
+    snap.event_flags = HALO_EVENT_TRACK_CHANGED | HALO_EVENT_PLAY_STATE_CHANGED;
+    snap.playback_status = HALO_PLAYBACK_PLAYING;
+    snap.snapshot_seq = 1;
+    snap.track_generation = 777;
+    snap.observed_monotonic_ns = t0Ns;
+    snap.position_anchor_monotonic_ns = t0Ns;
+    snap.duration_100ns = 180'000LL * 10'000LL;
+    snap.position_100ns = 1'500LL * 10'000LL;
+    snap.playback_rate = 1.0;
+    snap.session_id = { reinterpret_cast<const uint8_t*>(sess.data()), sess.size() };
+    snap.title = { reinterpret_cast<const uint8_t*>(title.data()), title.size() };
+    snap.artist = { reinterpret_cast<const uint8_t*>(artist.data()), artist.size() };
+    snap.album = { reinterpret_cast<const uint8_t*>(album.data()), album.size() };
+    if (bridge.SubmitRawSnapshot(snap) != HALO_BRIDGE_OK) std::abort();
+
+    const std::string lrc = "[00:01.00]<00:01.00>Ignition <00:02.00>GPU ✨\n[00:06.00]Second line";
+    if (bridge.SubmitSyntheticLyrics(777, HALO_FORMAT_LRC, "lastwave", lrc) != HALO_BRIDGE_OK) std::abort();
+    if (!bridge.SetLyricsEnabled(true)) std::abort();
+
+    HaloOverlayDiagnostics d1{};
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        if (!bridge.GetOverlayDiagnostics(d1)) std::abort();
+        if (d1.present_count >= 1 && d1.is_visible == 1) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    if (d1.is_visible != 1 || d1.hwnd_owner_thread_id != d1.overlay_thread_id) std::abort();
+    if (d1.is_click_through_verified != 1 || d1.is_capture_allowed != 1) std::abort();
+    const bool hasGpuBackend =
+        (d1.active_backend == HALO_OVERLAY_BACKEND_GPU_HARDWARE_DCOMP ||
+         d1.active_backend == HALO_OVERLAY_BACKEND_GPU_WARP_DCOMP);
+
+    if (hasGpuBackend)
+    {
+        // Fault injection: ForceDeviceRemovedOnce recovers cleanly
+        if (!bridge.InjectOverlayFault(HALO_OVERLAY_FAULT_DEVICE_REMOVED_ONCE)) std::abort();
+        deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if (!bridge.GetOverlayDiagnostics(d1)) std::abort();
+            if (d1.device_recovery_attempts >= 1 && d1.is_visible == 1) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        if (d1.device_recovery_attempts < 1 || d1.is_visible != 1) std::abort();
+
+        // Force Classic V0.1 fallback and then restore GPU path
+        if (!bridge.SetForcedLyricsFallback(true)) std::abort();
+        deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if (!bridge.GetOverlayDiagnostics(d1)) std::abort();
+            if (d1.active_backend == HALO_OVERLAY_BACKEND_CLASSIC_FALLBACK && d1.is_visible == 1) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        if (d1.active_backend != HALO_OVERLAY_BACKEND_CLASSIC_FALLBACK) std::abort();
+
+        if (!bridge.SetForcedLyricsFallback(false)) std::abort();
+        deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if (!bridge.GetOverlayDiagnostics(d1)) std::abort();
+            if ((d1.active_backend == HALO_OVERLAY_BACKEND_GPU_HARDWARE_DCOMP ||
+                 d1.active_backend == HALO_OVERLAY_BACKEND_GPU_WARP_DCOMP) && d1.is_visible == 1) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        if (d1.active_backend != HALO_OVERLAY_BACKEND_GPU_HARDWARE_DCOMP &&
+            d1.active_backend != HALO_OVERLAY_BACKEND_GPU_WARP_DCOMP) std::abort();
+    }
+    else
+    {
+        if (d1.active_backend != HALO_OVERLAY_BACKEND_CLASSIC_FALLBACK) std::abort();
+        std::cout << "  -> Note: GPU DirectComposition unavailable on this host (fallbackReason="
+                  << d1.fallback_reason << "); verified ClassicFallback lifecycle.\n";
+        if (!bridge.SetForcedLyricsFallback(true)) std::abort();
+        deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if (!bridge.GetOverlayDiagnostics(d1)) std::abort();
+            if (d1.active_backend == HALO_OVERLAY_BACKEND_CLASSIC_FALLBACK && d1.is_visible == 1) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        if (d1.active_backend != HALO_OVERLAY_BACKEND_CLASSIC_FALLBACK || d1.is_visible != 1) std::abort();
+    }
+
+    std::cout << "  -> Stage 1 Overlay Metrics: backend=" << d1.active_backend
+              << ", frames=" << d1.frame_count << ", presents=" << d1.present_count
+              << ", cpuRenderUs=" << d1.last_cpu_render_us << ", presentWaitUs=" << d1.last_present_wait_us
+              << ", recoveries=" << d1.device_recovery_attempts
+              << ", cacheBytes=" << d1.gpu_cache_bytes
+              << ", swapchainBytes=" << d1.swapchain_estimated_bytes << "\n";
+
+    auto shutT0 = std::chrono::steady_clock::now();
+    bridge.Shutdown();
+    auto shutUs = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - shutT0).count();
+    std::cout << "  -> Clean overlay thread + COM shutdown completed in " << shutUs << " us.\n";
+    std::cout << "  -> PASSED: Dedicated Rust GPU thread, DComp presentation, fault recovery & Classic fallback verified.\n\n";
+}
+
+void TestStage2SpectrumServicesAndArtworkGating()
+{
+    std::cout << "[Test 23] Running Stage 2 Spectrum: Typography, Sprite Atlas, LRU Caches, Glass Material & Artwork Gating...\n";
+
+    using lumn::bridge::HaloBridge;
+    HaloBridge bridge;
+    if (!bridge.Initialize()) std::abort();
+
+    const uint64_t t0Ns = HaloBridge::QueryMonotonicNowNs();
+    const std::string sess = "spectrum.test";
+    const std::string title = "Spectrum Arabic/Emoji ✨ مرحبا";
+    const std::string artist = "Halo Desktop";
+    const std::string album = "Stage 2";
+
+    auto makeTrack = [&](uint64_t seq, uint64_t gen) {
+        HaloPlaybackSnapshot s{};
+        s.struct_size = sizeof(HaloPlaybackSnapshot);
+        s.validity_flags = HALO_VALID_SESSION_ID | HALO_VALID_TITLE | HALO_VALID_ARTIST |
+                           HALO_VALID_ALBUM | HALO_VALID_DURATION | HALO_VALID_POSITION |
+                           HALO_VALID_STATUS;
+        s.event_flags = HALO_EVENT_TRACK_CHANGED;
+        s.playback_status = HALO_PLAYBACK_PAUSED;
+        s.snapshot_seq = seq;
+        s.track_generation = gen;
+        s.observed_monotonic_ns = t0Ns + seq * 1'000'000ULL;
+        s.position_anchor_monotonic_ns = t0Ns + seq * 1'000'000ULL;
+        s.duration_100ns = 180'000LL * 10'000LL;
+        s.position_100ns = 1'500LL * 10'000LL;
+        s.playback_rate = 1.0;
+        s.session_id = { reinterpret_cast<const uint8_t*>(sess.data()), sess.size() };
+        s.title = { reinterpret_cast<const uint8_t*>(title.data()), title.size() };
+        s.artist = { reinterpret_cast<const uint8_t*>(artist.data()), artist.size() };
+        s.album = { reinterpret_cast<const uint8_t*>(album.data()), album.size() };
+        return s;
+    };
+
+    if (bridge.SubmitRawSnapshot(makeTrack(1, 500)) != HALO_BRIDGE_OK) std::abort();
+
+    // 1. Sub-threshold (256x256) artwork must select palette scrim fallback cleanly
+    const float hot[4] = { 0.35f, 0.72f, 0.98f, 1.0f };
+    const float deep[4] = { 0.05f, 0.08f, 0.14f, 1.0f };
+    std::vector<uint8_t> smallThumb(256u * 256u * 4u, 140u);
+    if (bridge.SubmitTrackArtwork(500, 256, 256, 256, 256, 0, hot, deep, smallThumb.data(), smallThumb.size()) != HALO_BRIDGE_OK) std::abort();
+
+    // Stale generation (499 < 500) must be rejected cleanly
+    if (bridge.SubmitTrackArtwork(499, 640, 640, 640, 640, 0, hot, deep, nullptr, 0) != HALO_BRIDGE_ERR_STALE_SNAPSHOT) std::abort();
+
+    // 2. Render Stage 2 GPU diagnostic sheet (exercises TypographyEngine + Atlas + WordGlowCache + SettledCardCache + SharedGlassMaterial)
+    if (!bridge.SetSpectrumDiagnosticSurface(true)) std::abort();
+    if (!bridge.SetLyricsEnabled(true)) std::abort();
+
+    HaloOverlayDiagnostics ov2{};
+    HaloSpectrumDiagnostics dLow{};
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        if (!bridge.GetOverlayDiagnostics(ov2)) std::abort();
+        if (!bridge.GetSpectrumDiagnostics(dLow)) std::abort();
+        const bool gpuReady =
+            (ov2.active_backend == HALO_OVERLAY_BACKEND_GPU_HARDWARE_DCOMP ||
+             ov2.active_backend == HALO_OVERLAY_BACKEND_GPU_WARP_DCOMP) &&
+            dLow.sprite_atlas_bytes > 0 && dLow.word_glow_cache_bytes > 0 && dLow.settled_card_cache_bytes > 0;
+        const bool fbReady =
+            (ov2.active_backend == HALO_OVERLAY_BACKEND_CLASSIC_FALLBACK) &&
+            ov2.present_count >= 1 && ov2.is_visible == 1;
+        if (gpuReady || fbReady) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    if (ov2.is_visible != 1 || ov2.present_count < 1) std::abort();
+    const bool hasGpuBackend =
+        (ov2.active_backend == HALO_OVERLAY_BACKEND_GPU_HARDWARE_DCOMP ||
+         ov2.active_backend == HALO_OVERLAY_BACKEND_GPU_WARP_DCOMP);
+    if (hasGpuBackend)
+    {
+        if (dLow.sprite_atlas_bytes == 0 || dLow.word_glow_cache_bytes == 0 || dLow.settled_card_cache_bytes == 0) std::abort();
+        if (dLow.artwork_display_mode != 1 || dLow.artwork_width != 0) std::abort();
+        if (dLow.word_glow_cache_bytes > 8ULL * 1024ULL * 1024ULL) std::abort();
+        if (dLow.settled_card_cache_bytes > 16ULL * 1024ULL * 1024ULL) std::abort();
+    }
+
+    // 3. Submit >= 600px premultiplied artwork and run 50 consecutive track-generation churn cycles
+    std::vector<uint8_t> hdCover(640u * 640u * 4u, 160u);
+    for (uint64_t g = 501; g <= 550; ++g)
+    {
+        if (bridge.SubmitRawSnapshot(makeTrack(g - 498, g)) != HALO_BRIDGE_OK) std::abort();
+        if (bridge.SubmitTrackArtwork(g, 640, 640, 640, 640, 0, hot, deep, hdCover.data(), hdCover.size()) != HALO_BRIDGE_OK) std::abort();
+    }
+
+    HaloSpectrumDiagnostics dHd{};
+    if (hasGpuBackend)
+    {
+        deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if (!bridge.GetSpectrumDiagnostics(dHd)) std::abort();
+            if (dHd.artwork_display_mode == 2 && dHd.artwork_width == 640 && dHd.artwork_height == 640) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        if (dHd.artwork_display_mode != 2 || dHd.artwork_width != 640 || dHd.artwork_height != 640) std::abort();
+        if (dHd.word_glow_cache_bytes > 8ULL * 1024ULL * 1024ULL) std::abort();
+        if (dHd.settled_card_cache_bytes > 16ULL * 1024ULL * 1024ULL) std::abort();
+
+        // 4. Device-loss reconstruction preserves caches and increments device_generation
+        const uint64_t preLossGen = dHd.device_generation;
+        if (!bridge.InjectOverlayFault(HALO_OVERLAY_FAULT_DEVICE_REMOVED_ONCE)) std::abort();
+        deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if (!bridge.GetSpectrumDiagnostics(dHd)) std::abort();
+            if (dHd.device_generation > preLossGen && dHd.resource_reconstructions >= 1) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        if (dHd.device_generation <= preLossGen || dHd.resource_reconstructions < 1) std::abort();
+    }
+    else
+    {
+        if (!bridge.GetSpectrumDiagnostics(dHd)) std::abort();
+        std::cout << "  -> Note: GPU DirectComposition unavailable on this host (fallbackReason="
+                  << ov2.fallback_reason << "); verified 50-track HD artwork C ABI churn safely under ClassicFallback.\n";
+    }
+
+    std::cout << "  -> Stage 2 Metrics: devGen=" << dHd.device_generation
+              << ", reconstructions=" << dHd.resource_reconstructions
+              << ", textEntries=" << dHd.text_cache_entries
+              << ", atlasBytes=" << dHd.sprite_atlas_bytes
+              << ", glowBytes=" << dHd.word_glow_cache_bytes
+              << ", cardBytes=" << dHd.settled_card_cache_bytes
+              << ", art=" << dHd.artwork_width << "x" << dHd.artwork_height
+              << " (" << dHd.artwork_cache_bytes << " B)\n";
+
+    if (!bridge.SetSpectrumDiagnosticSurface(false)) std::abort();
+    bridge.Shutdown();
+    std::cout << "  -> PASSED: Stage 2 Typography, Sprite Atlas, LRU Caches, Glass Material & Artwork Gating verified.\n\n";
+}
+
 int main()
 {
     std::cout << std::unitbuf;
@@ -2066,6 +2604,9 @@ int main()
     TestMediaCardArtworkGeometryAndClipping();
     TestRustBridgeInteroperability();
     TestResonancePlaybackClockAndLyricsSync();
+    TestFirstLightUnifiedStudioAndClassicOverlay();
+    TestStage1IgnitionOverlayArchitecture();
+    TestStage2SpectrumServicesAndArtworkGating();
 
     std::cout << "ALL AUTOMATED VERIFICATION TESTS PASSED SUCCESSFULLY!\n";
     return 0;

@@ -4,13 +4,31 @@
 #include <d2d1.h>
 #include <dwrite.h>
 #include <wrl/client.h>
+#include <cstdint>
 #include <functional>
+#include <string>
 #include <vector>
 #include "../settings/LightingSettings.hpp"
 #include "../media/ColorExtractor.hpp"
 
 namespace lumn::ui
 {
+
+struct LyricsPanelState
+{
+    bool         hasTrack        = false;
+    uint64_t     trackGeneration = 0;
+    std::wstring title;
+    std::wstring artist;
+    std::wstring providerLabel; // Live Resonance status + sync quality + provider (never hardcoded)
+    int32_t      lyricsStatus    = 0; // HALO_LYRICS_*
+    int32_t      syncQuality     = 0; // HALO_SYNC_*
+    bool         cacheHit        = false;
+    bool         offlineMode     = false;
+    std::vector<uint8_t> artworkRGBA;
+    uint32_t     artworkWidth    = 0;
+    uint32_t     artworkHeight   = 0;
+};
 
 class LightingStudioWindow
 {
@@ -31,7 +49,19 @@ public:
     bool IsVisible() const;
 
     void SetArtworkPalette(const media::RimPalette& palette);
+    void SetLyricsPanelState(const LyricsPanelState& state);
     void SetActiveSection(int section);
+    void SetOnLyricsToggled(std::function<void(bool)> cb) { m_onLyricsToggled = std::move(cb); }
+    void SetOnEdgeLightingToggled(std::function<void(bool)> cb) { m_onEdgeLightingToggled = std::move(cb); }
+    void SetOnLyricsOffsetChanged(std::function<void(int)> cb) { m_onLyricsOffsetChanged = std::move(cb); }
+    void SetOnLyricsStyleChanged(std::function<void(settings::LyricsStyle)> cb) { m_onLyricsStyleChanged = std::move(cb); }
+
+    // Helpers exposed cleanly for automated verification tests
+    void AdjustLyricsOffsetMs(int deltaMs);
+    void ResetLyricsOffsetMs();
+    void ToggleLyricsEnabled();
+    void ToggleEdgeLightingEnabled();
+
     HWND GetHandle() const noexcept { return m_hWnd; }
 
 private:
@@ -42,8 +72,16 @@ private:
     void DiscardDeviceResources();
     void Render();
 
+    void RenderLyricsSection();
     void RenderPlasmaSection();
     void RenderMediaCardSection();
+    void RenderToggleSwitch(float x, float y, bool enabled);
+    void UpdateLyricsArtworkBitmap();
+
+    bool HandleLeftColumnClick(float x, float y);
+    bool HandleRightColumnClick(float lx, float y);
+    bool IsLeftColumnHandCursor(float x, float y) const;
+    bool IsRightColumnHandCursor(float lx, float y) const;
 
     void GenerateWheelBitmap(float brightness);
     void UpdateColorFromWheel(float mouseX, float mouseY);
@@ -60,7 +98,13 @@ private:
     HWND m_hWnd = nullptr;
     settings::LightingConfig* m_config = nullptr;
     OnChangedCallback m_onChanged;
+    std::function<void(bool)> m_onLyricsToggled;
+    std::function<void(bool)> m_onEdgeLightingToggled;
+    std::function<void(int)> m_onLyricsOffsetChanged;
+    std::function<void(settings::LyricsStyle)> m_onLyricsStyleChanged;
     media::RimPalette m_artworkPalette;
+    LyricsPanelState m_lyricsState;
+    uint64_t m_uploadedArtworkGen = 0;
 
     // Active Section: 0 = Plasma Lighting, 1 = Media Card Appearance
     int m_currentSection = 0;
@@ -80,12 +124,16 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_tfSmall;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_tfSmallCenter;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_tfMono;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> m_tfTrackTitle;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> m_tfTrackMeta;
 
     // Solid color brush
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_brushSolid;
 
-    // Design-time DIP dimensions
-    static constexpr float DESIGN_WIDTH = 440.0f;
+    // Design-time DIP dimensions (Two-column unified Studio: Left=Lyrics 440, Right=Lighting 440)
+    static constexpr float COLUMN_WIDTH  = 440.0f;
+    static constexpr float RIGHT_COL_X   = 440.0f;
+    static constexpr float DESIGN_WIDTH  = 880.0f;
     static constexpr float DESIGN_HEIGHT = 640.0f;
 
     // Interactive Color Wheel Bitmap
@@ -98,6 +146,7 @@ private:
     static constexpr float CARD_WHEEL_RADIUS   = 56.0f;
 
     Microsoft::WRL::ComPtr<ID2D1Bitmap> m_wheelBitmap;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap> m_lyricsArtworkBitmap;
     std::vector<uint32_t> m_wheelPixels;
     float m_lastWheelBrightness = -1.0f;
 

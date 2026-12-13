@@ -36,6 +36,11 @@ enum class SolidColorMode : int
     MixCustom      = 1
 };
 
+enum class LyricsStyle : int
+{
+    Classic = 0
+};
+
 struct MediaCardConfig
 {
     CardMaterial   material       = CardMaterial::LiquidGlass;
@@ -180,6 +185,12 @@ struct LightingConfig
     float glowIntensity  = 1.0f; // [0.2x, 3.0x], default 1.0
     float animationSpeed = 1.0f; // [0.2x, 3.0x], default 1.0
 
+    // Master toggles and Lyrics Studio configuration
+    bool        edgeLightingEnabled = true;
+    bool        lyricsEnabled       = true;
+    LyricsStyle lyricsStyle         = LyricsStyle::Classic;
+    int         lyricsOffsetMs      = 0; // [-60000, +60000], +ms advances lyrics earlier
+
     // Registry persistence: HKEY_CURRENT_USER\Software\HaloDesktop\Lighting
     bool Load()
     {
@@ -257,9 +268,38 @@ struct LightingConfig
         loadFloatPercent(L"GlowIntensity", glowIntensity);
         loadFloatPercent(L"AnimationSpeed", animationSpeed);
 
+        dwSize = sizeof(dwVal);
+        if (RegQueryValueExW(hKey, L"EdgeLightingEnabled", nullptr, &dwType, reinterpret_cast<LPBYTE>(&dwVal), &dwSize) == ERROR_SUCCESS)
+        {
+            edgeLightingEnabled = (dwVal != 0);
+        }
+
         mediaCard.Load(hKey);
 
         RegCloseKey(hKey);
+
+        HKEY hLyricsKey = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\HaloDesktop\\Lyrics", 0, KEY_READ, &hLyricsKey) == ERROR_SUCCESS)
+        {
+            dwSize = sizeof(dwVal);
+            if (RegQueryValueExW(hLyricsKey, L"LyricsEnabled", nullptr, &dwType, reinterpret_cast<LPBYTE>(&dwVal), &dwSize) == ERROR_SUCCESS)
+            {
+                lyricsEnabled = (dwVal != 0);
+            }
+            dwSize = sizeof(dwVal);
+            if (RegQueryValueExW(hLyricsKey, L"LyricsStyle", nullptr, &dwType, reinterpret_cast<LPBYTE>(&dwVal), &dwSize) == ERROR_SUCCESS)
+            {
+                lyricsStyle = (dwVal == 0) ? LyricsStyle::Classic : LyricsStyle::Classic;
+            }
+            dwSize = sizeof(dwVal);
+            if (RegQueryValueExW(hLyricsKey, L"LyricsOffsetMs", nullptr, &dwType, reinterpret_cast<LPBYTE>(&dwVal), &dwSize) == ERROR_SUCCESS)
+            {
+                int32_t signedOffset = static_cast<int32_t>(dwVal);
+                lyricsOffsetMs = std::clamp(signedOffset, -60000, 60000);
+            }
+            RegCloseKey(hLyricsKey);
+        }
+
         return true;
     }
 
@@ -299,9 +339,28 @@ struct LightingConfig
         saveFloatPercent(L"GlowIntensity", glowIntensity);
         saveFloatPercent(L"AnimationSpeed", animationSpeed);
 
+        DWORD dwEdge = edgeLightingEnabled ? 1u : 0u;
+        RegSetValueExW(hKey, L"EdgeLightingEnabled", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dwEdge), sizeof(dwEdge));
+
         mediaCard.Save(hKey);
 
         RegCloseKey(hKey);
+
+        HKEY hLyricsKey = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\HaloDesktop\\Lyrics", 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hLyricsKey, nullptr) == ERROR_SUCCESS)
+        {
+            DWORD dwLyrics = lyricsEnabled ? 1u : 0u;
+            RegSetValueExW(hLyricsKey, L"LyricsEnabled", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dwLyrics), sizeof(dwLyrics));
+
+            DWORD dwStyle = static_cast<DWORD>(lyricsStyle);
+            RegSetValueExW(hLyricsKey, L"LyricsStyle", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dwStyle), sizeof(dwStyle));
+
+            DWORD dwOffset = static_cast<DWORD>(static_cast<int32_t>(std::clamp(lyricsOffsetMs, -60000, 60000)));
+            RegSetValueExW(hLyricsKey, L"LyricsOffsetMs", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dwOffset), sizeof(dwOffset));
+
+            RegCloseKey(hLyricsKey);
+        }
+
         return true;
     }
 };

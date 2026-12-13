@@ -126,6 +126,18 @@ public:
     using StateChangeCallback = std::function<void(const PlaybackStateSnapshot&, uint32_t /*eventFlags*/)>;
     void SetOnStateChanged(StateChangeCallback callback);
 
+    // Optional asynchronous high-res artwork / palette handoff for Stage 2 ArtworkTextureManager.
+    using ArtworkReadyCallback = std::function<void(
+        uint64_t /*trackGeneration*/,
+        uint32_t /*sourceWidth*/,
+        uint32_t /*sourceHeight*/,
+        uint32_t /*decodedWidth*/,
+        uint32_t /*decodedHeight*/,
+        const RimPalette& /*palette*/,
+        const std::vector<uint8_t>& /*pbgraPixels*/
+    )>;
+    void SetOnArtworkReady(ArtworkReadyCallback callback);
+
     // Playback control commands (dispatched safely to the active GSMTC session)
     void TogglePlayPause();
     void PlayTrack();
@@ -156,12 +168,20 @@ private:
     void EnqueueCommand(CommandType type, double seekFraction = 0.0);
     PlaybackStateSnapshot BuildPlaybackSnapshotLocked(bool hasSession) const;
     void EmitStateChanged(const PlaybackStateSnapshot& snapshot, uint32_t eventFlags);
+    void EmitArtworkReady(uint64_t trackGeneration,
+                          uint32_t sourceWidth,
+                          uint32_t sourceHeight,
+                          uint32_t decodedWidth,
+                          uint32_t decodedHeight,
+                          const RimPalette& palette,
+                          const std::vector<uint8_t>& pbgraPixels);
 
     mutable std::mutex m_mutex;
     MediaTrackInfo m_currentTrack;
 
     std::mutex m_callbackMutex;
     StateChangeCallback m_onStateChanged;
+    ArtworkReadyCallback m_onArtworkReady;
 
     std::mutex m_cmdMutex;
     std::vector<PendingCommand> m_pendingCommands;
