@@ -33,6 +33,8 @@ set(SOURCES
     src/media/ColorExtractor.cpp
     src/media/MediaSessionWatcher.hpp
     src/media/MediaSessionWatcher.cpp
+    src/bridge/HaloBridge.hpp
+    src/bridge/HaloBridge.cpp
     src/ui/MediaCardRenderer.hpp
     src/ui/MediaCardRenderer.cpp
     src/ui/MediaCardWindow.hpp
@@ -97,6 +99,63 @@ else()
     message(WARNING "Could not locate C++/WinRT include path automatically. Build may fail if winrt headers are not on include path.")
 endif()
 
+# Portable Rust / Cargo Integration (Phase 2A - Nexus)
+find_program(CARGO_EXECUTABLE cargo
+    HINTS "$ENV{CARGO_HOME}/bin" "$ENV{USERPROFILE}/.cargo/bin"
+)
+if (NOT CARGO_EXECUTABLE)
+    message(FATAL_ERROR "Cargo executable not found. Please install Rust via rustup and ensure cargo is available on PATH.")
+endif()
+
+if (CMAKE_VS_PLATFORM_NAME)
+    set(_HALO_TARGET_ARCH "${CMAKE_VS_PLATFORM_NAME}")
+elseif (CMAKE_CXX_COMPILER_ARCHITECTURE_ID)
+    set(_HALO_TARGET_ARCH "${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}")
+else()
+    set(_HALO_TARGET_ARCH "${CMAKE_SYSTEM_PROCESSOR}")
+endif()
+string(TOLOWER "${_HALO_TARGET_ARCH}" _HALO_TARGET_ARCH_LOWER)
+
+if (_HALO_TARGET_ARCH_LOWER MATCHES "arm64|aarch64")
+    set(HALO_RUST_TARGET "aarch64-pc-windows-msvc")
+elseif (_HALO_TARGET_ARCH_LOWER MATCHES "x64|amd64|x86_64")
+    set(HALO_RUST_TARGET "x86_64-pc-windows-msvc")
+else()
+    message(FATAL_ERROR "Unsupported Windows target architecture '${_HALO_TARGET_ARCH}' for halo-bridge Rust target.")
+endif()
+message(STATUS "Halo Rust target triple: ${HALO_RUST_TARGET}")
+
+set(HALO_RUST_MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/rust/Cargo.toml")
+set(HALO_RUST_TARGET_DIR "${CMAKE_CURRENT_SOURCE_DIR}/rust/target")
+set(HALO_RUST_LIB_DEBUG "${HALO_RUST_TARGET_DIR}/${HALO_RUST_TARGET}/debug/halo_bridge.lib")
+set(HALO_RUST_LIB_RELEASE "${HALO_RUST_TARGET_DIR}/${HALO_RUST_TARGET}/release/halo_bridge.lib")
+
+add_custom_target(halo_bridge_cargo ALL
+    COMMAND "${CARGO_EXECUTABLE}" build
+        --manifest-path "${HALO_RUST_MANIFEST}"
+        --package halo-bridge
+        --target "${HALO_RUST_TARGET}"
+        --locked
+        "$<IF:$<CONFIG:Debug>,--profile=dev,--release>"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust"
+    BYPRODUCTS
+        "${HALO_RUST_LIB_DEBUG}"
+        "${HALO_RUST_LIB_RELEASE}"
+    COMMENT "Building Rust static library halo_bridge (${HALO_RUST_TARGET} / $<CONFIG>)"
+    VERBATIM
+)
+
+add_library(halo_bridge STATIC IMPORTED GLOBAL)
+set_target_properties(halo_bridge PROPERTIES
+    IMPORTED_LOCATION_DEBUG "${HALO_RUST_LIB_DEBUG}"
+    IMPORTED_LOCATION_RELEASE "${HALO_RUST_LIB_RELEASE}"
+    IMPORTED_LOCATION_RELWITHDEBINFO "${HALO_RUST_LIB_RELEASE}"
+    IMPORTED_LOCATION_MINSIZEREL "${HALO_RUST_LIB_RELEASE}"
+    INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/rust/crates/halo-bridge/include"
+    INTERFACE_LINK_LIBRARIES "kernel32;ntdll;userenv;ws2_32;dbghelp"
+)
+add_dependencies(halo_bridge halo_bridge_cargo)
+
 add_executable(LumnOverlay WIN32 ${SOURCES})
 
 target_include_directories(LumnOverlay PRIVATE
@@ -124,6 +183,7 @@ target_link_libraries(LumnOverlay PRIVATE
     dwmapi
     comctl32
     comdlg32
+    halo_bridge
 )
 
 # Ensure plasmaRim.hlsl and liquidGlass.hlsl are copied alongside the built executable
@@ -156,6 +216,7 @@ if (BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_verificatio
         src/render/BackdropSampler.cpp
         src/media/MediaSessionWatcher.cpp
         src/media/ColorExtractor.cpp
+        src/bridge/HaloBridge.cpp
         src/audio/MusicSyncClock.cpp
         resources/halo.rc
     )
@@ -185,6 +246,7 @@ if (BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_verificatio
         dwmapi
         comctl32
         comdlg32
+        halo_bridge
     )
 
     add_test(NAME VerificationTest COMMAND LumnVerification)
