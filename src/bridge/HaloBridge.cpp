@@ -14,6 +14,8 @@ static_assert(sizeof(HaloPlaybackSnapshot) == 136, "HaloPlaybackSnapshot ABI siz
 static_assert(alignof(HaloPlaybackSnapshot) == 8, "HaloPlaybackSnapshot ABI alignment mismatch");
 static_assert(sizeof(HaloBridgeDiagnostics) == 136, "HaloBridgeDiagnostics ABI size mismatch");
 static_assert(alignof(HaloBridgeDiagnostics) == 8, "HaloBridgeDiagnostics ABI alignment mismatch");
+static_assert(sizeof(HaloLyricsState) == 160, "HaloLyricsState ABI size mismatch");
+static_assert(alignof(HaloLyricsState) == 8, "HaloLyricsState ABI alignment mismatch");
 
 HaloBridge::~HaloBridge()
 {
@@ -26,6 +28,11 @@ HaloBridge::~HaloBridge()
 uint32_t HaloBridge::QueryAbiVersion() noexcept
 {
     return halo_bridge_abi_version();
+}
+
+uint64_t HaloBridge::QueryMonotonicNowNs() noexcept
+{
+    return halo_bridge_monotonic_now_ns();
 }
 
 bool HaloBridge::Initialize() noexcept
@@ -296,6 +303,89 @@ bool HaloBridge::CopyMetadataUtf8(std::string& outSession,
     {
         return false;
     }
+}
+
+bool HaloBridge::GetLyricsState(HaloLyricsState& outState, uint64_t nowMonotonicNs) const noexcept
+{
+    outState = {};
+    outState.struct_size = sizeof(HaloLyricsState);
+    return halo_bridge_get_lyrics_state(nowMonotonicNs, &outState) == HALO_BRIDGE_OK;
+}
+
+bool HaloBridge::CopyLyricsDiagnosticsUtf8(std::string& outProvider,
+                                           std::string& outActiveLine,
+                                           std::string& outActiveWord,
+                                           uint64_t nowMonotonicNs) const noexcept
+{
+    try
+    {
+        size_t pLen = 0, lLen = 0, wLen = 0;
+        int32_t qStatus = halo_bridge_copy_lyrics_diagnostics(
+            nowMonotonicNs,
+            nullptr, 0, &pLen,
+            nullptr, 0, &lLen,
+            nullptr, 0, &wLen
+        );
+        if (qStatus != HALO_BRIDGE_OK)
+        {
+            return false;
+        }
+
+        outProvider.resize(pLen);
+        outActiveLine.resize(lLen);
+        outActiveWord.resize(wLen);
+
+        int32_t cStatus = halo_bridge_copy_lyrics_diagnostics(
+            nowMonotonicNs,
+            outProvider.empty() ? nullptr : reinterpret_cast<uint8_t*>(outProvider.data()), outProvider.size(), &pLen,
+            outActiveLine.empty() ? nullptr : reinterpret_cast<uint8_t*>(outActiveLine.data()), outActiveLine.size(), &lLen,
+            outActiveWord.empty() ? nullptr : reinterpret_cast<uint8_t*>(outActiveWord.data()), outActiveWord.size(), &wLen
+        );
+        if (cStatus != HALO_BRIDGE_OK)
+        {
+            return false;
+        }
+
+        outProvider.resize(std::min(outProvider.size(), pLen));
+        outActiveLine.resize(std::min(outActiveLine.size(), lLen));
+        outActiveWord.resize(std::min(outActiveWord.size(), wLen));
+        return true;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+bool HaloBridge::SetLyricsOffsetMs(int64_t offsetMs) noexcept
+{
+    return halo_bridge_set_lyrics_offset_ms(offsetMs) == HALO_BRIDGE_OK;
+}
+
+bool HaloBridge::SetOfflineMode(bool offline) noexcept
+{
+    return halo_bridge_set_offline_mode(offline ? 1 : 0) == HALO_BRIDGE_OK;
+}
+
+HaloBridgeStatus HaloBridge::SubmitSyntheticLyrics(uint64_t trackGeneration,
+                                                   HaloLyricsFormatKind formatKind,
+                                                   const std::string& providerId,
+                                                   const std::string& payloadUtf8) noexcept
+{
+    HaloUtf8Slice pidSlice{
+        providerId.empty() ? nullptr : reinterpret_cast<const uint8_t*>(providerId.data()),
+        providerId.size()
+    };
+    HaloUtf8Slice payloadSlice{
+        payloadUtf8.empty() ? nullptr : reinterpret_cast<const uint8_t*>(payloadUtf8.data()),
+        payloadUtf8.size()
+    };
+    return static_cast<HaloBridgeStatus>(halo_bridge_submit_synthetic_lyrics(
+        trackGeneration,
+        static_cast<int32_t>(formatKind),
+        pidSlice,
+        payloadSlice
+    ));
 }
 
 } // namespace lumn::bridge
