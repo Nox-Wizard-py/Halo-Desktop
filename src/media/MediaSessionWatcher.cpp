@@ -653,16 +653,25 @@ void MediaSessionWatcher::WorkerThreadFunc()
                 }
             }
 
-            // Timeline properties
+            // Timeline properties + genuine GSMTC anchor age recovery
             int64_t authPos100ns = 0;
             int64_t authDur100ns = 0;
             int64_t authTimeRaw = 0;
+            auto anchorTime = std::chrono::steady_clock::now();
             auto timeline = activeSession.GetTimelineProperties();
             if (timeline)
             {
                 authPos100ns = timeline.Position().count();
                 authDur100ns = timeline.EndTime().count();
                 authTimeRaw = timeline.LastUpdatedTime().time_since_epoch().count();
+                if (isPlaying && authTimeRaw > 0)
+                {
+                    int64_t age100ns = (winrt::clock::now() - timeline.LastUpdatedTime()).count();
+                    if (age100ns > 0 && age100ns <= 150000000LL) // 0..15s plausible GSMTC update age
+                    {
+                        anchorTime -= std::chrono::nanoseconds(age100ns * 100LL);
+                    }
+                }
             }
 
             auto mediaProps = activeSession.TryGetMediaPropertiesAsync().get();
@@ -704,7 +713,7 @@ void MediaSessionWatcher::WorkerThreadFunc()
                     m_currentTrack.cardArtworkHeight = 0;
                     m_currentTrack.position100ns = authPos100ns;
                     m_currentTrack.duration100ns = authDur100ns;
-                    m_currentTrack.lastUpdatedTime = std::chrono::steady_clock::now();
+                    m_currentTrack.lastUpdatedTime = anchorTime;
                     m_currentTrack.playbackRate = playbackRate;
                     m_currentTrack.canPlay = canPlay;
                     m_currentTrack.canPause = canPause;
@@ -797,7 +806,11 @@ void MediaSessionWatcher::WorkerThreadFunc()
                 else if (isPlaying && hasNewSample)
                 {
                     // Media is playing and a new authoritative sample arrived from GSMTC
-                    int64_t delta100ns = authPos100ns - currentLocalPos100ns;
+                    auto elapsedSinceAnchor100ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - anchorTime
+                    ).count() / 100LL;
+                    int64_t projectedAuthPos100ns = authPos100ns + static_cast<int64_t>(elapsedSinceAnchor100ns * playbackRate);
+                    int64_t delta100ns = projectedAuthPos100ns - currentLocalPos100ns;
 
                     // Seek Detection:
                     // Genuine seek occurs when the authoritative position differs significantly (> 1.0s forward or backward)
@@ -806,8 +819,10 @@ void MediaSessionWatcher::WorkerThreadFunc()
                     bool isBackwardSeek = (posChanged && delta100ns < -10000000LL); // < -1.0s
 
                     // Periodic streaming sync (e.g. Spotify sending 1s updates):
-                    // If drift between local and remote exceeds 0.5s, gently re-anchor
+                    // If drift between local and remote exceeds 0.5s, gently re-anchor MediaCard display state
                     bool isDriftRebase = (posChanged && std::abs(delta100ns) > 5000000LL && std::abs(delta100ns) <= 10000000LL);
+                    // Forward finer >15ms GSMTC samples to HaloBridge for tight lyrics PLL convergence
+                    bool isFineLyricsSync = (posChanged && std::abs(delta100ns) > 150000LL);
 
                     if (isForwardSeek || isBackwardSeek || isDriftRebase)
                     {
@@ -816,7 +831,7 @@ void MediaSessionWatcher::WorkerThreadFunc()
                         if (authDur100ns > 0) m_currentTrack.duration100ns = authDur100ns;
                         m_currentTrack.playbackRate = playbackRate;
                         m_currentTrack.canSeek = canSeek;
-                        m_currentTrack.lastUpdatedTime = std::chrono::steady_clock::now();
+                        m_currentTrack.lastUpdatedTime = anchorTime;
                         deltaFlags = PlaybackEventPositionUpdate |
                                      ((isForwardSeek || isBackwardSeek) ? PlaybackEventSeekDiscontinuity : 0u);
                         deltaSnapshot = BuildPlaybackSnapshotLocked(true);
@@ -824,6 +839,16 @@ void MediaSessionWatcher::WorkerThreadFunc()
                         std::string reason = isForwardSeek ? "FORWARD_SEEK" : (isBackwardSeek ? "BACKWARD_SEEK" : "STREAM_SYNC");
                         LogMedia("[GSMTC Rebase] " + reason + " | Target: " + std::to_string(authPos100ns / 10000000.0) +
                                  "s | Delta: " + std::to_string(delta100ns / 10000000.0) + "s");
+                    }
+                    else if (isFineLyricsSync)
+                    {
+                        std::lock_guard<std::mutex> lock(m_mutex);
+                        deltaSnapshot = BuildPlaybackSnapshotLocked(true);
+                        deltaSnapshot.position100ns = authPos100ns;
+                        deltaSnapshot.lastUpdatedTime = anchorTime;
+                        deltaSnapshot.playbackRate = playbackRate;
+                        if (authDur100ns > 0) deltaSnapshot.duration100ns = authDur100ns;
+                        deltaFlags = PlaybackEventPositionUpdate;
                     }
 
                     // Always record the accepted sample so we don't re-process it

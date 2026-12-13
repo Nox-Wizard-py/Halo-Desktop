@@ -392,6 +392,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     uint32_t frameCount = 0;
     double lastElapsedSeconds = 0.0;
     double accumulatedAnimTime = 0.0;
+    int32_t lastLoggedLyricsStatus = -1;
+    uint64_t lastLoggedLyricsGen = 0;
+    int32_t lastLoggedLineIdx = -1;
+    bool logLyricsTicks = (wcsstr(GetCommandLineW(), L"--lyrics-diag") != nullptr);
 
     bool appRunning = true;
     while (appRunning)
@@ -501,6 +505,40 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         if (mediaCard.IsVisible())
         {
             mediaCard.Render(timeSec);
+        }
+
+        // Phase 2B headless diagnostic trace (logs transitions or `--lyrics-diag` active lines).
+        if (rustBridgeInitialized)
+        {
+            HaloLyricsState lstate{};
+            if (rustBridge.GetLyricsState(lstate))
+            {
+                bool transition = (lstate.track_generation != lastLoggedLyricsGen) ||
+                                  (lstate.lyrics_status != lastLoggedLyricsStatus);
+                bool lineChanged = logLyricsTicks &&
+                                   (lstate.lyrics_status == HALO_LYRICS_READY) &&
+                                   (lstate.primary_line_index != lastLoggedLineIdx);
+                if (transition || lineChanged)
+                {
+                    lastLoggedLyricsGen = lstate.track_generation;
+                    lastLoggedLyricsStatus = lstate.lyrics_status;
+                    lastLoggedLineIdx = lstate.primary_line_index;
+                    std::string prov, lineTxt, wordTxt;
+                    rustBridge.CopyLyricsDiagnosticsUtf8(prov, lineTxt, wordTxt);
+                    logFile << "[Halo][Lyrics][Gen " << lstate.track_generation
+                            << "] status=" << lstate.lyrics_status
+                            << " quality=" << lstate.sync_quality
+                            << " provider=" << (prov.empty() ? "-" : prov)
+                            << " conf=" << lstate.match_confidence
+                            << " cache=" << static_cast<int>(lstate.cache_hit)
+                            << " posMs=" << lstate.estimated_position_ms
+                            << " line=" << lstate.primary_line_index
+                            << " lines=" << lstate.line_count;
+                    if (!lineTxt.empty()) logFile << " text=\"" << lineTxt << "\"";
+                    if (!wordTxt.empty()) logFile << " word=\"" << wordTxt << "\"";
+                    logFile << "\n";
+                }
+            }
         }
 
         frameCount++;

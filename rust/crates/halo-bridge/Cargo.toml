@@ -9,5 +9,9 @@ description = "C ABI FFI bridge for Halo Desktop hybrid C++20/Rust subsystem"
 name = "halo_bridge"
 crate-type = ["staticlib"]
 
+[dependencies]
+halo-lyrics = { path = "../halo-lyrics" }
+tokio = { version = "1", features = ["rt", "sync"] }
+
 [lints]
 workspace = true

@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/halo-bridge",
+    "crates/halo-lyrics",
 ]
 
 [workspace.package]

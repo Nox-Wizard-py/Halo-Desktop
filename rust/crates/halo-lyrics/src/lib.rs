@@ -1,0 +1,13 @@
+//! Halo Desktop Lyrics Engine (`halo-lyrics`).
+//!
+//! Phase 2B — Resonance: Renderer-independent domain model, track matching,
+//! parsers, multi-provider orchestrator, precision playback clock, cache, and
+//! deterministic synchronization engine.
+
+pub mod cache;
+pub mod clock;
+pub mod matching;
+pub mod model;
+pub mod parser;
+pub mod provider;
+pub mod sync;
