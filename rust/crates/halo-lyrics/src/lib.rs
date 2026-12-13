@@ -6,9 +6,13 @@
 
 pub mod cache;
 pub mod clock;
+pub mod coordinator;
+#[cfg(windows)]
+pub mod gpu_context;
 pub mod matching;
 pub mod model;
 pub mod overlay;
 pub mod parser;
 pub mod provider;
 pub mod sync;
+pub mod typography;
