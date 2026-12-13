@@ -367,6 +367,26 @@ bool HaloBridge::SetOfflineMode(bool offline) noexcept
     return halo_bridge_set_offline_mode(offline ? 1 : 0) == HALO_BRIDGE_OK;
 }
 
+bool HaloBridge::SetLyricsEnabled(bool enabled) noexcept
+{
+    return halo_bridge_set_lyrics_enabled(enabled ? 1 : 0) == HALO_BRIDGE_OK;
+}
+
+bool HaloBridge::SetLyricsStyle(int32_t styleKind) noexcept
+{
+    return halo_bridge_set_lyrics_style(styleKind) == HALO_BRIDGE_OK;
+}
+
+bool HaloBridge::UpdateLyricsOverlay(uint64_t nowMonotonicNs) noexcept
+{
+    return halo_bridge_update_lyrics_overlay(nowMonotonicNs) == HALO_BRIDGE_OK;
+}
+
+bool HaloBridge::IsLyricsOverlayVisible() const noexcept
+{
+    return halo_bridge_is_lyrics_overlay_visible() != 0;
+}
+
 HaloBridgeStatus HaloBridge::SubmitSyntheticLyrics(uint64_t trackGeneration,
                                                    HaloLyricsFormatKind formatKind,
                                                    const std::string& providerId,
