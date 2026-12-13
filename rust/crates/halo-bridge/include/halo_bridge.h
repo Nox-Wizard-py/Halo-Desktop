@@ -10,7 +10,7 @@ extern "C" {
 // Explicit ABI semantic version (Major.Minor).
 // Breaking layout/signature changes bump MAJOR; backwards-compatible additions bump MINOR.
 #define HALO_BRIDGE_ABI_VERSION_MAJOR 1u
-#define HALO_BRIDGE_ABI_VERSION_MINOR 2u
+#define HALO_BRIDGE_ABI_VERSION_MINOR 4u
 #define HALO_BRIDGE_ABI_VERSION ((HALO_BRIDGE_ABI_VERSION_MAJOR << 16) | HALO_BRIDGE_ABI_VERSION_MINOR)
 
 // Status codes returned across the C ABI (explicit int32_t representation).
@@ -90,9 +90,16 @@ typedef enum HaloClockConfidence {
     HALO_CLOCK_AUTHORITATIVE = 3
 } HaloClockConfidence;
 
-// Phase 2C Lyrics Rendering Style identifier.
+// Lyrics Rendering Style identifiers (Stage 0 reserves 0..=6; only Classic is currently enabled).
+// Submitting unimplemented IDs 1..=6 or unknown values returns HALO_BRIDGE_ERR_INVALID_ARGUMENT.
 typedef enum HaloLyricsStyleKind {
-    HALO_LYRICS_STYLE_CLASSIC = 0
+    HALO_LYRICS_STYLE_CLASSIC = 0,
+    HALO_LYRICS_STYLE_CONSTELLATION = 1,
+    HALO_LYRICS_STYLE_FISHEYE = 2,
+    HALO_LYRICS_STYLE_FISHEYE_VISUAL = 3,
+    HALO_LYRICS_STYLE_CODE = 4,
+    HALO_LYRICS_STYLE_NATIVE_DESIGN = 5,
+    HALO_LYRICS_STYLE_NATIVE_NOTIFS = 6
 } HaloLyricsStyleKind;
 
 // Format kind for synthetic/testing injection across FFI.
@@ -199,6 +206,87 @@ typedef struct HaloLyricsState {
     uint64_t cache_misses;
 } HaloLyricsState;
 
+// POD snapshot mirroring C++ WASAPI `lumn::audio::AudioRenderState` (32 bytes, 4-byte aligned).
+// Actual field semantics from `MusicSyncClock::Tick`:
+// - phase: monotonically accumulated perimeter shader phase [0.0, +inf), frozen when paused (NOT [0,1) musical beat phase).
+// - bloom: transient surge envelope [0.0, 1.0] driven by peak/baseline detector (0.0 when paused or silent).
+// - energy: asymmetric fast-attack / smooth-release normalized WASAPI RMS energy envelope [0.0, 1.0].
+// - beat_pulse: instantaneous Gaussian beat transient [0.0, 1.0] (0.0 when paused or silent).
+// - bpm: smoothed EMA tempo estimate in beats per minute (default 120.0; beat-locked range [30.0, 240.0]).
+// - is_playing: 1 when active audio signal & playback run together, 0 when paused or silent >= 1.5s.
+typedef struct HaloAudioBeatSnapshot {
+    uint32_t struct_size;
+    float phase;
+    float bloom;
+    float energy;
+    float beat_pulse;
+    float bpm;
+    uint8_t is_playing;
+    uint8_t reserved[7];
+} HaloAudioBeatSnapshot;
+
+// Active Stage 1 overlay renderer backend classification.
+typedef enum HaloOverlayBackend {
+    HALO_OVERLAY_BACKEND_NONE = 0,
+    HALO_OVERLAY_BACKEND_GPU_HARDWARE_DCOMP = 1,
+    HALO_OVERLAY_BACKEND_GPU_WARP_DCOMP = 2,
+    HALO_OVERLAY_BACKEND_CLASSIC_FALLBACK = 3
+} HaloOverlayBackend;
+
+// Presentation state of the dedicated Rust overlay thread.
+typedef enum HaloPresentationState {
+    HALO_PRESENT_HIDDEN = 0,
+    HALO_PRESENT_IDLE_STATIC = 1,
+    HALO_PRESENT_PRESENTING = 2,
+    HALO_PRESENT_FALLBACK = 3,
+    HALO_PRESENT_DEVICE_RECOVERING = 4,
+    HALO_PRESENT_SHUT_DOWN = 5
+} HaloPresentationState;
+
+// Deterministic fault injection modes (`GpuFaultInjection`) for verification harnesses.
+typedef enum HaloOverlayFault {
+    HALO_OVERLAY_FAULT_NONE = 0,
+    HALO_OVERLAY_FAULT_HARDWARE_FAIL = 1,
+    HALO_OVERLAY_FAULT_WARP_FAIL = 2,
+    HALO_OVERLAY_FAULT_SWAPCHAIN_FAIL = 3,
+    HALO_OVERLAY_FAULT_DCOMP_FAIL = 4,
+    HALO_OVERLAY_FAULT_DEVICE_REMOVED_ONCE = 5,
+    HALO_OVERLAY_FAULT_DEVICE_REMOVED_PERSISTENT = 6,
+    HALO_OVERLAY_FAULT_RESIZE_FAILURE_ONCE = 7
+} HaloOverlayFault;
+
+// Fixed-size POD diagnostics reported by the dedicated Rust overlay coordinator (176 bytes, 8-byte aligned).
+typedef struct HaloOverlayDiagnostics {
+    uint32_t struct_size;
+    int32_t active_backend;
+    int32_t presentation_state;
+    int32_t fallback_reason;
+    uint8_t is_visible;
+    uint8_t is_click_through_verified;
+    uint8_t is_capture_allowed;
+    uint8_t force_classic_fallback;
+    uint32_t last_fault_injection;
+    uint64_t overlay_thread_id;
+    uint64_t hwnd_owner_thread_id;
+    uint64_t frame_count;
+    uint64_t present_count;
+    uint64_t last_cpu_render_us;
+    uint64_t last_present_wait_us;
+    uint64_t min_frame_interval_us;
+    uint64_t max_frame_interval_us;
+    uint64_t avg_frame_interval_us;
+    uint64_t mailbox_updates;
+    uint64_t mailbox_coalesced;
+    uint64_t hidden_wakeups;
+    uint64_t hidden_audio_suppressed;
+    uint64_t stale_audio_rejected;
+    uint64_t device_recovery_attempts;
+    uint64_t dpi_change_count;
+    uint64_t gpu_cache_bytes;
+    uint64_t swapchain_estimated_bytes;
+    uint64_t shutdown_duration_us;
+} HaloOverlayDiagnostics;
+
 // Query compiled Rust ABI version ((MAJOR << 16) | MINOR). Thread-safe, lock-free.
 uint32_t halo_bridge_abi_version(void);
 
@@ -266,6 +354,18 @@ int32_t halo_bridge_update_lyrics_overlay(uint64_t now_monotonic_ns);
 
 // Returns 1 if the native Rust lyrics overlay window is currently visible, 0 otherwise.
 uint8_t halo_bridge_is_lyrics_overlay_visible(void);
+
+// Submit latest C++ WASAPI AudioRenderState snapshot cleanly (never allocates or wakes hidden overlay).
+int32_t halo_bridge_submit_audio_beat(const HaloAudioBeatSnapshot* snapshot);
+
+// Retrieve dedicated Rust overlay thread & DirectComposition diagnostics snapshot.
+int32_t halo_bridge_get_overlay_diagnostics(HaloOverlayDiagnostics* out_diag);
+
+// Diagnostic toggle to force Classic V0.1 layered-window fallback (`1`) or allow GPU path (`0`).
+int32_t halo_bridge_set_forced_lyrics_fallback(uint8_t force_fallback);
+
+// Diagnostic fault injection (`HALO_OVERLAY_FAULT_*`) for automated GPU device-loss recovery tests.
+int32_t halo_bridge_inject_overlay_fault(int32_t fault_kind);
 
 #ifdef __cplusplus
 }
