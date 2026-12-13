@@ -280,6 +280,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "unicode-normalization",
+ "windows-sys",
 ]
 
 [[package]]
