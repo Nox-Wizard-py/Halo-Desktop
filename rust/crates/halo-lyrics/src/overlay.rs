@@ -176,6 +176,22 @@ pub struct OverlayDiagnosticsSnapshot {
     pub gpu_cache_bytes: u64,
     pub swapchain_estimated_bytes: u64,
     pub last_shutdown_us: u64,
+    // Stage 2 (Spectrum) shared rendering service counters
+    pub device_generation: u64,
+    pub resource_reconstructions: u64,
+    pub hidden_evictions: u64,
+    pub text_cache_entries: u64,
+    pub text_cache_hits: u64,
+    pub text_cache_misses: u64,
+    pub sprite_atlas_bytes: u64,
+    pub word_glow_cache_bytes: u64,
+    pub word_glow_evictions: u64,
+    pub settled_card_cache_bytes: u64,
+    pub settled_card_evictions: u64,
+    pub artwork_width: u32,
+    pub artwork_height: u32,
+    pub artwork_cache_bytes: u64,
+    pub artwork_display_mode: i32,
 }
 
 /// High-level readiness of the lyrics subsystem mirrored by the overlay.
@@ -585,9 +601,9 @@ pub mod d2d_classic {
         CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, HTTRANSPARENT,
         HWND_TOPMOST, IDC_ARROW, IsWindowVisible, LoadCursorW, MA_NOACTIVATE, RegisterClassExW,
         SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
-        ShowWindow, ULW_ALPHA, UnregisterClassW, UpdateLayeredWindow, WM_ERASEBKGND,
-        WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST,
+        WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT, WS_POPUP,
     };
     use windows::core::{IUnknown, Interface, PCWSTR, w};
 
@@ -1124,11 +1140,30 @@ pub mod d2d_classic {
     }
 
     const FALLBACK_CLASS_NAME: PCWSTR = w!("HaloClassicLyricsOverlayClass");
+    static FALLBACK_CLASS_ONCE: std::sync::Once = std::sync::Once::new();
+
+    fn register_fallback_class() {
+        FALLBACK_CLASS_ONCE.call_once(|| {
+            // SAFETY: Registers shared process window class once, preventing multi-thread UnregisterClassW races.
+            unsafe {
+                let hinst = GetModuleHandleW(None).unwrap_or_default();
+                let wc = WNDCLASSEXW {
+                    cbSize: size_of::<WNDCLASSEXW>() as u32,
+                    style: CS_HREDRAW | CS_VREDRAW,
+                    lpfnWndProc: Some(fallback_wnd_proc),
+                    hInstance: hinst.into(),
+                    hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                    lpszClassName: FALLBACK_CLASS_NAME,
+                    ..Default::default()
+                };
+                let _ = RegisterClassExW(&wc);
+            }
+        });
+    }
 
     /// Validated Classic V0.1 layered-window fallback renderer (`ID2D1DCRenderTarget`).
     pub struct ClassicFallbackWindow {
         hwnd: HWND,
-        class_atom: u16,
         owner_thread_id: u32,
         d2d: Option<ClassicDcResources>,
         dib: Option<DibSurface>,
@@ -1141,7 +1176,6 @@ pub mod d2d_classic {
         pub fn new() -> Self {
             Self {
                 hwnd: HWND::default(),
-                class_atom: 0,
                 owner_thread_id: 0,
                 d2d: None,
                 dib: None,
@@ -1187,11 +1221,6 @@ pub mod d2d_classic {
                 unsafe {
                     if GetCurrentThreadId() == self.owner_thread_id {
                         let _ = DestroyWindow(self.hwnd);
-                        if self.class_atom != 0 {
-                            let hinst = GetModuleHandleW(None).unwrap_or_default();
-                            let _ = UnregisterClassW(FALLBACK_CLASS_NAME, Some(hinst.into()));
-                            self.class_atom = 0;
-                        }
                     }
                 }
                 self.hwnd = HWND::default();
@@ -1202,19 +1231,10 @@ pub mod d2d_classic {
             if !self.hwnd.0.is_null() {
                 return self.d2d.is_some();
             }
+            register_fallback_class();
             // SAFETY: Registers layered non-activating click-through window on current thread.
             unsafe {
                 let hinst = GetModuleHandleW(None).unwrap_or_default();
-                let wc = WNDCLASSEXW {
-                    cbSize: size_of::<WNDCLASSEXW>() as u32,
-                    style: CS_HREDRAW | CS_VREDRAW,
-                    lpfnWndProc: Some(fallback_wnd_proc),
-                    hInstance: hinst.into(),
-                    hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-                    lpszClassName: FALLBACK_CLASS_NAME,
-                    ..Default::default()
-                };
-                self.class_atom = RegisterClassExW(&wc);
 
                 let ex_style = WS_EX_LAYERED
                     | WS_EX_TRANSPARENT
