@@ -85,6 +85,10 @@ public:
                                    uint64_t nowMonotonicNs = 0) const noexcept;
     bool SetLyricsOffsetMs(int64_t offsetMs) noexcept;
     bool SetOfflineMode(bool offline) noexcept;
+    bool SetLyricsEnabled(bool enabled) noexcept;
+    bool SetLyricsStyle(int32_t styleKind) noexcept;
+    bool UpdateLyricsOverlay(uint64_t nowMonotonicNs = 0) noexcept;
+    bool IsLyricsOverlayVisible() const noexcept;
     HaloBridgeStatus SubmitSyntheticLyrics(uint64_t trackGeneration,
                                            HaloLyricsFormatKind formatKind,
                                            const std::string& providerId,
