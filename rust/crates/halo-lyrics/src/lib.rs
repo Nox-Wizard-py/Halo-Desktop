@@ -8,6 +8,7 @@ pub mod cache;
 pub mod clock;
 pub mod matching;
 pub mod model;
+pub mod overlay;
 pub mod parser;
 pub mod provider;
 pub mod sync;
