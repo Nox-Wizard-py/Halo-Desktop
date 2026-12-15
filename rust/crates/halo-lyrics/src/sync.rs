@@ -142,6 +142,10 @@ impl SyncEngine {
         self.global_offset_ms
     }
 
+    pub fn total_offset_ms(&self) -> i64 {
+        self.global_offset_ms.saturating_add(self.track_offset_ms)
+    }
+
     pub fn set_track_offset_ms(&mut self, offset_ms: i64) {
         self.track_offset_ms = offset_ms;
     }
