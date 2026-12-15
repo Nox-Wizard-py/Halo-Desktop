@@ -75,6 +75,64 @@ BOOL AdjustWindowRectDpi(LPRECT prc, DWORD dwStyle, BOOL bMenu, DWORD dwExStyle,
 
 namespace lumn::ui
 {
+namespace
+{
+struct LyricsStyleChoice
+{
+    settings::LyricsStyle style;
+    bool classicEnhanced;
+    const wchar_t* label;
+    const wchar_t* description;
+    const wchar_t* statusSubtitle;
+    const wchar_t* modeBadge;
+};
+
+constexpr LyricsStyleChoice kLyricsStyleChoices[] = {
+    { settings::LyricsStyle::Classic, false, L"Classic",
+      L"Discrete word highlight \u00B7 Zero animation", L"Classic lyrics display active", L"Compact" },
+    { settings::LyricsStyle::Classic, true, L"Classic Enhanced",
+      L"Progressive word glow \u00B7 Smooth reveal", L"Classic Enhanced display active", L"Compact" },
+    { settings::LyricsStyle::Code, false, L"Code",
+      L"Fullscreen IDE syntax \u00B7 Live cursor typing", L"Code fullscreen display active", L"Fullscreen" },
+    { settings::LyricsStyle::NativeDesign, false, L"Native Design",
+      L"Fullscreen translucent glass lyric cards", L"Native Design fullscreen display active", L"Fullscreen" },
+    { settings::LyricsStyle::NativeNotifs, false, L"Native Notifs",
+      L"Fullscreen lock-screen notification stack", L"Native Notifs fullscreen display active", L"Fullscreen" },
+};
+
+const LyricsStyleChoice& FindActiveLyricsChoice(const settings::LightingConfig* cfg) noexcept
+{
+    if (cfg)
+    {
+        for (const auto& choice : kLyricsStyleChoices)
+        {
+            if (choice.style == cfg->lyricsStyle && choice.classicEnhanced == cfg->lyricsClassicEnhanced)
+            {
+                return choice;
+            }
+        }
+        for (const auto& choice : kLyricsStyleChoices)
+        {
+            if (choice.style == cfg->lyricsStyle)
+            {
+                return choice;
+            }
+        }
+    }
+    return kLyricsStyleChoices[0];
+}
+
+constexpr float STYLE_TRIGGER_X = 24.0f;
+constexpr float STYLE_TRIGGER_Y = 194.0f;
+constexpr float STYLE_TRIGGER_W = 392.0f;
+constexpr float STYLE_TRIGGER_H = 34.0f;
+constexpr float STYLE_MENU_X    = 24.0f;
+constexpr float STYLE_MENU_Y    = 231.0f;
+constexpr float STYLE_MENU_W    = 392.0f;
+constexpr float STYLE_MENU_PAD  = 4.0f;
+constexpr float STYLE_ITEM_H    = 30.0f;
+constexpr float STYLE_MENU_H    = static_cast<float>(std::size(kLyricsStyleChoices)) * STYLE_ITEM_H + STYLE_MENU_PAD * 2.0f;
+} // namespace
 
 LightingStudioWindow::LightingStudioWindow() = default;
 
@@ -224,6 +282,8 @@ void LightingStudioWindow::Show()
 
 void LightingStudioWindow::Hide()
 {
+    m_styleDropdownOpen = false;
+    m_hoveredDropdownIndex = -1;
     if (m_hWnd)
     {
         ShowWindow(m_hWnd, SW_HIDE);
@@ -528,9 +588,10 @@ void LightingStudioWindow::RenderLyricsSection()
     m_brushSolid->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
     m_renderTarget->DrawText(L"Lyrics Studio", 13, m_tfHeader.Get(), D2D1::RectF(24.0f, 14.0f, 344.0f, 34.0f), m_brushSolid.Get());
 
+    const auto& activeChoice = FindActiveLyricsChoice(m_config);
     m_brushSolid->SetColor(D2D1::ColorF(0.55f, 0.55f, 0.60f, 1.0f));
     const wchar_t* lyricsSub = m_config->lyricsEnabled
-        ? L"Classic lyrics display active"
+        ? activeChoice.statusSubtitle
         : L"Lyrics overlay turned off";
     m_renderTarget->DrawText(lyricsSub, static_cast<UINT32>(wcslen(lyricsSub)), m_tfSubheader.Get(), D2D1::RectF(24.0f, 34.0f, 344.0f, 50.0f), m_brushSolid.Get());
 
@@ -619,47 +680,55 @@ void LightingStudioWindow::RenderLyricsSection()
         m_tfTrackMeta.Get(), D2D1::RectF(122.0f, 125.0f, 402.0f, 143.0f), m_brushSolid.Get()
     );
 
-    // Section B: Lyrics Animation Selector (Classic only for Phase 2C.0, extensible registry array)
+    // Section B: Lyrics Animation Style Dropdown (implemented modes only; Constellation/Fisheye/FisheyeVisual reserved)
     m_brushSolid->SetColor(D2D1::ColorF(0.58f, 0.60f, 0.68f, 1.0f));
     m_renderTarget->DrawText(L"LYRICS ANIMATION", 16, m_tfSmall.Get(), D2D1::RectF(24.0f, 174.0f, 320.0f, 192.0f), m_brushSolid.Get());
 
-    struct StyleOption
-    {
-        settings::LyricsStyle style;
-        const wchar_t* label;
-    };
-    static constexpr StyleOption kStyleOptions[] = {
-        { settings::LyricsStyle::Classic, L"Classic" }
-    };
+    D2D1_ROUNDED_RECT triggerRect = D2D1::RoundedRect(
+        D2D1::RectF(STYLE_TRIGGER_X, STYLE_TRIGGER_Y, STYLE_TRIGGER_X + STYLE_TRIGGER_W, STYLE_TRIGGER_Y + STYLE_TRIGGER_H),
+        7.0f, 7.0f
+    );
+    m_brushSolid->SetColor(m_styleDropdownOpen ? D2D1::ColorF(0.18f, 0.19f, 0.24f, 1.0f) : D2D1::ColorF(0.135f, 0.140f, 0.175f, 1.0f));
+    m_renderTarget->FillRoundedRectangle(&triggerRect, m_brushSolid.Get());
+    m_brushSolid->SetColor(m_styleDropdownOpen ? D2D1::ColorF(0.35f, 0.62f, 0.95f, 0.85f) : D2D1::ColorF(0.24f, 0.25f, 0.31f, 1.0f));
+    m_renderTarget->DrawRoundedRectangle(&triggerRect, m_brushSolid.Get(), 1.0f);
 
-    const float styleBtnW = 124.0f;
-    const float styleBtnH = 34.0f;
-    const float styleGap = 10.0f;
-    for (size_t i = 0; i < std::size(kStyleOptions); ++i)
-    {
-        float bx = 24.0f + static_cast<float>(i) * (styleBtnW + styleGap);
-        float by = 198.0f;
-        bool active = (m_config->lyricsStyle == kStyleOptions[i].style);
-        D2D1_ROUNDED_RECT styleRect = D2D1::RoundedRect(D2D1::RectF(bx, by, bx + styleBtnW, by + styleBtnH), 7.0f, 7.0f);
+    m_brushSolid->SetColor(D2D1::ColorF(0.97f, 0.98f, 1.0f, 1.0f));
+    m_renderTarget->DrawText(
+        activeChoice.label,
+        static_cast<UINT32>(wcslen(activeChoice.label)),
+        m_tfLabel.Get(),
+        D2D1::RectF(STYLE_TRIGGER_X + 12.0f, STYLE_TRIGGER_Y + 8.0f, STYLE_TRIGGER_X + 270.0f, STYLE_TRIGGER_Y + 26.0f),
+        m_brushSolid.Get()
+    );
 
-        m_brushSolid->SetColor(active ? D2D1::ColorF(0.24f, 0.25f, 0.31f, 1.0f) : D2D1::ColorF(0.13f, 0.13f, 0.16f, 1.0f));
-        m_renderTarget->FillRoundedRectangle(&styleRect, m_brushSolid.Get());
-        m_brushSolid->SetColor(active ? D2D1::ColorF(0.35f, 0.62f, 0.95f, 0.70f) : D2D1::ColorF(0.20f, 0.21f, 0.26f, 1.0f));
-        m_renderTarget->DrawRoundedRectangle(&styleRect, m_brushSolid.Get(), 1.0f);
+    // Compact vs Fullscreen badge on right of dropdown button
+    m_brushSolid->SetColor(D2D1::ColorF(0.58f, 0.63f, 0.74f, 1.0f));
+    m_renderTarget->DrawText(
+        activeChoice.modeBadge,
+        static_cast<UINT32>(wcslen(activeChoice.modeBadge)),
+        m_tfSmallCenter.Get(),
+        D2D1::RectF(STYLE_TRIGGER_X + 286.0f, STYLE_TRIGGER_Y + 9.0f, STYLE_TRIGGER_X + 364.0f, STYLE_TRIGGER_Y + 25.0f),
+        m_brushSolid.Get()
+    );
 
-        m_brushSolid->SetColor(active ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f) : D2D1::ColorF(0.65f, 0.67f, 0.74f, 1.0f));
-        m_renderTarget->DrawText(
-            kStyleOptions[i].label,
-            static_cast<UINT32>(wcslen(kStyleOptions[i].label)),
-            m_tfLabelCenter.Get(),
-            D2D1::RectF(bx, by + 8.0f, bx + styleBtnW, by + 26.0f),
-            m_brushSolid.Get()
-        );
-    }
+    // Chevron indicator (points up when open, down when closed)
+    const float chevX = STYLE_TRIGGER_X + STYLE_TRIGGER_W - 18.0f;
+    const float chevY = STYLE_TRIGGER_Y + 17.0f;
+    const float chevDy = m_styleDropdownOpen ? -3.0f : 3.0f;
+    m_brushSolid->SetColor(D2D1::ColorF(0.76f, 0.80f, 0.88f, 1.0f));
+    m_renderTarget->DrawLine(D2D1::Point2F(chevX - 5.0f, chevY - chevDy), D2D1::Point2F(chevX, chevY + chevDy), m_brushSolid.Get(), 1.5f);
+    m_renderTarget->DrawLine(D2D1::Point2F(chevX, chevY + chevDy), D2D1::Point2F(chevX + 5.0f, chevY - chevDy), m_brushSolid.Get(), 1.5f);
 
-    const wchar_t* classicSub = L"Discrete sync · Zero animation";
-    m_brushSolid->SetColor(D2D1::ColorF(0.45f, 0.47f, 0.55f, 1.0f));
-    m_renderTarget->DrawText(classicSub, static_cast<UINT32>(wcslen(classicSub)), m_tfSmall.Get(), D2D1::RectF(158.0f, 207.0f, 416.0f, 226.0f), m_brushSolid.Get());
+    // Concise active style description beneath the selector
+    m_brushSolid->SetColor(D2D1::ColorF(0.50f, 0.53f, 0.61f, 1.0f));
+    m_renderTarget->DrawText(
+        activeChoice.description,
+        static_cast<UINT32>(wcslen(activeChoice.description)),
+        m_tfSmall.Get(),
+        D2D1::RectF(24.0f, 232.0f, 416.0f, 250.0f),
+        m_brushSolid.Get()
+    );
 
     // Section C: Timing Sync
     m_brushSolid->SetColor(D2D1::ColorF(0.58f, 0.60f, 0.68f, 1.0f));
@@ -755,6 +824,11 @@ void LightingStudioWindow::Render()
     }
 
     m_renderTarget->SetTransform(D2D1::Matrix3x2F::Identity());
+
+    if (m_styleDropdownOpen)
+    {
+        RenderStyleDropdownPopup();
+    }
 
     HRESULT hr = m_renderTarget->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET)
@@ -1599,17 +1673,19 @@ void LightingStudioWindow::ResetDefaults()
 {
     if (!m_config) return;
 
-    auto savedMediaCard     = m_config->mediaCard;
-    bool savedLyricsOn      = m_config->lyricsEnabled;
-    auto savedLyricsStyle   = m_config->lyricsStyle;
-    int  savedLyricsOffset  = m_config->lyricsOffsetMs;
-    bool prevEdgeOn         = m_config->edgeLightingEnabled;
+    auto savedMediaCard          = m_config->mediaCard;
+    bool savedLyricsOn           = m_config->lyricsEnabled;
+    auto savedLyricsStyle        = m_config->lyricsStyle;
+    bool savedLyricsClassicEnh   = m_config->lyricsClassicEnhanced;
+    int  savedLyricsOffset       = m_config->lyricsOffsetMs;
+    bool prevEdgeOn              = m_config->edgeLightingEnabled;
 
     *m_config = settings::LightingConfig();
-    m_config->mediaCard      = savedMediaCard;
-    m_config->lyricsEnabled  = savedLyricsOn;
-    m_config->lyricsStyle    = savedLyricsStyle;
-    m_config->lyricsOffsetMs = savedLyricsOffset;
+    m_config->mediaCard             = savedMediaCard;
+    m_config->lyricsEnabled         = savedLyricsOn;
+    m_config->lyricsStyle           = savedLyricsStyle;
+    m_config->lyricsClassicEnhanced = savedLyricsClassicEnh;
+    m_config->lyricsOffsetMs        = savedLyricsOffset;
 
     if (m_config->edgeLightingEnabled != prevEdgeOn && m_onEdgeLightingToggled)
     {
@@ -1667,12 +1743,114 @@ void LightingStudioWindow::ToggleEdgeLightingEnabled()
     if (m_hWnd) InvalidateRect(m_hWnd, nullptr, FALSE);
 }
 
+void LightingStudioWindow::SelectLyricsMode(settings::LyricsStyle style, bool classicEnhanced)
+{
+    if (!m_config) return;
+    const auto sanitizedStyle = settings::SanitizeLyricsStyle(static_cast<int32_t>(style));
+    const bool sanitizedEnhanced = (sanitizedStyle == settings::LyricsStyle::Classic) && classicEnhanced;
+    m_config->lyricsStyle = sanitizedStyle;
+    m_config->lyricsClassicEnhanced = sanitizedEnhanced;
+    m_styleDropdownOpen = false;
+    m_hoveredDropdownIndex = -1;
+    if (m_onLyricsStyleChanged)
+    {
+        m_onLyricsStyleChanged(m_config->lyricsStyle, m_config->lyricsClassicEnhanced);
+    }
+    NotifyChanged();
+    if (m_hWnd) InvalidateRect(m_hWnd, nullptr, FALSE);
+}
+
+void LightingStudioWindow::SetStyleDropdownOpen(bool open)
+{
+    if (m_styleDropdownOpen != open)
+    {
+        m_styleDropdownOpen = open;
+        m_hoveredDropdownIndex = -1;
+        if (m_hWnd) InvalidateRect(m_hWnd, nullptr, FALSE);
+    }
+}
+
+void LightingStudioWindow::RenderStyleDropdownPopup()
+{
+    if (!m_renderTarget || !m_brushSolid || !m_config) return;
+
+    D2D1_ROUNDED_RECT shadowRect = D2D1::RoundedRect(
+        D2D1::RectF(STYLE_MENU_X - 1.0f, STYLE_MENU_Y - 1.0f, STYLE_MENU_X + STYLE_MENU_W + 1.0f, STYLE_MENU_Y + STYLE_MENU_H + 3.0f),
+        9.0f, 9.0f
+    );
+    m_brushSolid->SetColor(D2D1::ColorF(0.02f, 0.02f, 0.03f, 0.65f));
+    m_renderTarget->FillRoundedRectangle(&shadowRect, m_brushSolid.Get());
+
+    D2D1_ROUNDED_RECT menuRect = D2D1::RoundedRect(
+        D2D1::RectF(STYLE_MENU_X, STYLE_MENU_Y, STYLE_MENU_X + STYLE_MENU_W, STYLE_MENU_Y + STYLE_MENU_H),
+        8.0f, 8.0f
+    );
+    m_brushSolid->SetColor(D2D1::ColorF(0.115f, 0.120f, 0.150f, 0.99f));
+    m_renderTarget->FillRoundedRectangle(&menuRect, m_brushSolid.Get());
+    m_brushSolid->SetColor(D2D1::ColorF(0.28f, 0.30f, 0.38f, 1.0f));
+    m_renderTarget->DrawRoundedRectangle(&menuRect, m_brushSolid.Get(), 1.0f);
+
+    for (size_t i = 0; i < std::size(kLyricsStyleChoices); ++i)
+    {
+        const auto& choice = kLyricsStyleChoices[i];
+        const float iy = STYLE_MENU_Y + STYLE_MENU_PAD + static_cast<float>(i) * STYLE_ITEM_H;
+        const bool isSelected = (m_config->lyricsStyle == choice.style && m_config->lyricsClassicEnhanced == choice.classicEnhanced);
+        const bool isHovered = (m_hoveredDropdownIndex == static_cast<int>(i));
+
+        if (isSelected || isHovered)
+        {
+            D2D1_ROUNDED_RECT itemBg = D2D1::RoundedRect(
+                D2D1::RectF(STYLE_MENU_X + 4.0f, iy + 1.0f, STYLE_MENU_X + STYLE_MENU_W - 4.0f, iy + STYLE_ITEM_H - 1.0f),
+                6.0f, 6.0f
+            );
+            m_brushSolid->SetColor(isSelected
+                ? D2D1::ColorF(0.20f, 0.25f, 0.36f, 1.0f)
+                : D2D1::ColorF(0.165f, 0.172f, 0.215f, 1.0f));
+            m_renderTarget->FillRoundedRectangle(&itemBg, m_brushSolid.Get());
+        }
+
+        if (isSelected)
+        {
+            m_brushSolid->SetColor(D2D1::ColorF(0.35f, 0.62f, 0.95f, 1.0f));
+            m_renderTarget->FillEllipse(D2D1::Ellipse(D2D1::Point2F(STYLE_MENU_X + 16.0f, iy + STYLE_ITEM_H * 0.5f), 3.0f, 3.0f), m_brushSolid.Get());
+        }
+
+        m_brushSolid->SetColor(isSelected ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f) : D2D1::ColorF(0.84f, 0.86f, 0.91f, 1.0f));
+        m_renderTarget->DrawText(
+            choice.label,
+            static_cast<UINT32>(wcslen(choice.label)),
+            m_tfLabel.Get(),
+            D2D1::RectF(STYLE_MENU_X + 26.0f, iy + 6.0f, STYLE_MENU_X + 290.0f, iy + 24.0f),
+            m_brushSolid.Get()
+        );
+
+        m_brushSolid->SetColor(isSelected ? D2D1::ColorF(0.65f, 0.78f, 0.98f, 1.0f) : D2D1::ColorF(0.50f, 0.53f, 0.62f, 1.0f));
+        m_renderTarget->DrawText(
+            choice.modeBadge,
+            static_cast<UINT32>(wcslen(choice.modeBadge)),
+            m_tfSmallCenter.Get(),
+            D2D1::RectF(STYLE_MENU_X + 306.0f, iy + 7.0f, STYLE_MENU_X + STYLE_MENU_W - 12.0f, iy + 23.0f),
+            m_brushSolid.Get()
+        );
+    }
+}
+
 bool LightingStudioWindow::IsLeftColumnHandCursor(float x, float y) const
 {
+    if (m_styleDropdownOpen &&
+        x >= STYLE_MENU_X && x <= STYLE_MENU_X + STYLE_MENU_W &&
+        y >= STYLE_MENU_Y && y <= STYLE_MENU_Y + STYLE_MENU_H)
+    {
+        return true;
+    }
     // Master Lyrics toggle switch
     if (x >= 364.0f && x <= 416.0f && y >= 18.0f && y <= 42.0f) return true;
-    // Classic style selector pill
-    if (x >= 24.0f && x <= 148.0f && y >= 198.0f && y <= 232.0f) return true;
+    // Lyrics Animation style dropdown trigger
+    if (x >= STYLE_TRIGGER_X && x <= STYLE_TRIGGER_X + STYLE_TRIGGER_W &&
+        y >= STYLE_TRIGGER_Y && y <= STYLE_TRIGGER_Y + STYLE_TRIGGER_H)
+    {
+        return true;
+    }
     // Timing sync 5 buttons (-0.5s, -0.1s, 0.0s, +0.1s, +0.5s)
     if (y >= 286.0f && y <= 322.0f && x >= 24.0f && x <= 416.0f)
     {
@@ -1739,13 +1917,11 @@ bool LightingStudioWindow::HandleLeftColumnClick(float x, float y)
         return true;
     }
 
-    // Lyrics Animation style selector: Classic
-    if (x >= 24.0f && x <= 148.0f && y >= 198.0f && y <= 232.0f)
+    // Lyrics Animation dropdown trigger
+    if (x >= STYLE_TRIGGER_X && x <= STYLE_TRIGGER_X + STYLE_TRIGGER_W &&
+        y >= STYLE_TRIGGER_Y && y <= STYLE_TRIGGER_Y + STYLE_TRIGGER_H)
     {
-        m_config->lyricsStyle = settings::LyricsStyle::Classic;
-        if (m_onLyricsStyleChanged) m_onLyricsStyleChanged(m_config->lyricsStyle);
-        NotifyChanged();
-        InvalidateRect(m_hWnd, nullptr, FALSE);
+        SetStyleDropdownOpen(!m_styleDropdownOpen);
         return true;
     }
 
@@ -1947,7 +2123,14 @@ LRESULT LightingStudioWindow::HandleMessage(HWND hWnd, UINT uMsg, WPARAM wParam,
     case WM_KEYDOWN:
         if (wParam == VK_ESCAPE)
         {
-            Hide();
+            if (m_styleDropdownOpen)
+            {
+                SetStyleDropdownOpen(false);
+            }
+            else
+            {
+                Hide();
+            }
             return 0;
         }
         break;
@@ -2012,6 +2195,29 @@ LRESULT LightingStudioWindow::HandleMessage(HWND hWnd, UINT uMsg, WPARAM wParam,
         float x = 0.0f, y = 0.0f;
         ScreenPixelToDip(hWnd, lParam, x, y);
 
+        if (m_styleDropdownOpen)
+        {
+            if (x >= STYLE_MENU_X && x <= STYLE_MENU_X + STYLE_MENU_W &&
+                y >= STYLE_MENU_Y + STYLE_MENU_PAD &&
+                y < STYLE_MENU_Y + STYLE_MENU_H - STYLE_MENU_PAD)
+            {
+                int idx = static_cast<int>((y - (STYLE_MENU_Y + STYLE_MENU_PAD)) / STYLE_ITEM_H);
+                if (idx >= 0 && idx < static_cast<int>(std::size(kLyricsStyleChoices)))
+                {
+                    SelectLyricsMode(kLyricsStyleChoices[idx].style, kLyricsStyleChoices[idx].classicEnhanced);
+                    return 0;
+                }
+            }
+            SetStyleDropdownOpen(false);
+            // If click was outside trigger too, consume it cleanly without accidentally pressing controls beneath.
+            if (!(x >= STYLE_TRIGGER_X && x <= STYLE_TRIGGER_X + STYLE_TRIGGER_W &&
+                  y >= STYLE_TRIGGER_Y && y <= STYLE_TRIGGER_Y + STYLE_TRIGGER_H))
+            {
+                return 0;
+            }
+            return 0;
+        }
+
         SetCapture(hWnd);
 
         bool handled = (x < RIGHT_COL_X)
@@ -2043,6 +2249,26 @@ LRESULT LightingStudioWindow::HandleMessage(HWND hWnd, UINT uMsg, WPARAM wParam,
         float x = 0.0f, y = 0.0f;
         ScreenPixelToDip(hWnd, lParam, x, y);
         float lx = x - RIGHT_COL_X;
+
+        if (m_styleDropdownOpen && m_dragState == DragState::None)
+        {
+            int newHover = -1;
+            if (x >= STYLE_MENU_X && x <= STYLE_MENU_X + STYLE_MENU_W &&
+                y >= STYLE_MENU_Y + STYLE_MENU_PAD &&
+                y < STYLE_MENU_Y + STYLE_MENU_H - STYLE_MENU_PAD)
+            {
+                int idx = static_cast<int>((y - (STYLE_MENU_Y + STYLE_MENU_PAD)) / STYLE_ITEM_H);
+                if (idx >= 0 && idx < static_cast<int>(std::size(kLyricsStyleChoices)))
+                {
+                    newHover = idx;
+                }
+            }
+            if (newHover != m_hoveredDropdownIndex)
+            {
+                m_hoveredDropdownIndex = newHover;
+                InvalidateRect(hWnd, nullptr, FALSE);
+            }
+        }
 
         if (m_dragState == DragState::Window)
         {
