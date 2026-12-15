@@ -14,6 +14,32 @@
 namespace lumn::platform
 {
 
+enum class EscDismissTarget
+{
+    None = 0,
+    AOD,
+    Studio,
+    MediaCard,
+    Lyrics,
+    EdgeLighting
+};
+
+// Priority: AOD/Studio UI outside effects, then Media Card -> Lyrics Overlay -> Edge Lighting.
+inline EscDismissTarget ResolveEscDismissTarget(
+    bool aodActive,
+    bool studioVisible,
+    bool mediaCardVisible,
+    bool lyricsVisible,
+    bool edgeLightingVisible) noexcept
+{
+    if (aodActive) return EscDismissTarget::AOD;
+    if (studioVisible) return EscDismissTarget::Studio;
+    if (mediaCardVisible) return EscDismissTarget::MediaCard;
+    if (lyricsVisible) return EscDismissTarget::Lyrics;
+    if (edgeLightingVisible) return EscDismissTarget::EdgeLighting;
+    return EscDismissTarget::None;
+}
+
 class Window
 {
 public:
@@ -37,6 +63,10 @@ public:
     void ToggleVisibility();
     bool IsVisible() const noexcept;
 
+    void SetEscapeHotkeyManagedByApp(bool managed) noexcept { m_escHotkeyManagedByApp = managed; }
+    void SetEscapeHotkeyActive(bool active) noexcept;
+    bool IsEscapeHotkeyRegistered() const noexcept { return m_escHotkeyRegistered; }
+
     HWND GetHandle() const noexcept { return m_hwnd; }
     uint32_t GetWidth() const noexcept { return m_width; }
     uint32_t GetHeight() const noexcept { return m_height; }
@@ -54,6 +84,8 @@ private:
     uint32_t m_width = 0;
     uint32_t m_height = 0;
     bool m_running = false;
+    bool m_escHotkeyManagedByApp = false;
+    bool m_escHotkeyRegistered = false;
     ResizeCallback m_onResize;
     EscapeCallback m_onEscape;
 
