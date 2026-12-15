@@ -38,8 +38,27 @@ enum class SolidColorMode : int
 
 enum class LyricsStyle : int
 {
-    Classic = 0
+    Classic      = 0,
+    // 1..=3 reserved for Constellation, Fisheye, FisheyeVisual (Stage 4)
+    Code         = 4,
+    NativeDesign = 5,
+    NativeNotifs = 6
 };
+
+inline bool IsImplementedLyricsStyle(int32_t rawStyle) noexcept
+{
+    return rawStyle == static_cast<int32_t>(LyricsStyle::Classic)
+        || rawStyle == static_cast<int32_t>(LyricsStyle::Code)
+        || rawStyle == static_cast<int32_t>(LyricsStyle::NativeDesign)
+        || rawStyle == static_cast<int32_t>(LyricsStyle::NativeNotifs);
+}
+
+inline LyricsStyle SanitizeLyricsStyle(int32_t rawStyle) noexcept
+{
+    return IsImplementedLyricsStyle(rawStyle)
+        ? static_cast<LyricsStyle>(rawStyle)
+        : LyricsStyle::Classic;
+}
 
 struct MediaCardConfig
 {
@@ -186,10 +205,11 @@ struct LightingConfig
     float animationSpeed = 1.0f; // [0.2x, 3.0x], default 1.0
 
     // Master toggles and Lyrics Studio configuration
-    bool        edgeLightingEnabled = true;
-    bool        lyricsEnabled       = true;
-    LyricsStyle lyricsStyle         = LyricsStyle::Classic;
-    int         lyricsOffsetMs      = 0; // [-60000, +60000], +ms advances lyrics earlier
+    bool        edgeLightingEnabled   = true;
+    bool        lyricsEnabled         = true;
+    LyricsStyle lyricsStyle           = LyricsStyle::Classic;
+    bool        lyricsClassicEnhanced = false;
+    int         lyricsOffsetMs        = 0; // [-60000, +60000], +ms advances lyrics earlier
 
     // Registry persistence: HKEY_CURRENT_USER\Software\HaloDesktop\Lighting
     bool Load()
@@ -286,10 +306,22 @@ struct LightingConfig
             {
                 lyricsEnabled = (dwVal != 0);
             }
+            bool styleWasImplemented = true;
             dwSize = sizeof(dwVal);
             if (RegQueryValueExW(hLyricsKey, L"LyricsStyle", nullptr, &dwType, reinterpret_cast<LPBYTE>(&dwVal), &dwSize) == ERROR_SUCCESS)
             {
-                lyricsStyle = (dwVal == 0) ? LyricsStyle::Classic : LyricsStyle::Classic;
+                const int32_t rawStyle = static_cast<int32_t>(dwVal);
+                styleWasImplemented = IsImplementedLyricsStyle(rawStyle);
+                lyricsStyle = SanitizeLyricsStyle(rawStyle);
+                if (!styleWasImplemented)
+                {
+                    lyricsClassicEnhanced = false;
+                }
+            }
+            dwSize = sizeof(dwVal);
+            if (RegQueryValueExW(hLyricsKey, L"LyricsClassicEnhanced", nullptr, &dwType, reinterpret_cast<LPBYTE>(&dwVal), &dwSize) == ERROR_SUCCESS)
+            {
+                lyricsClassicEnhanced = styleWasImplemented && (lyricsStyle == LyricsStyle::Classic) && (dwVal != 0);
             }
             dwSize = sizeof(dwVal);
             if (RegQueryValueExW(hLyricsKey, L"LyricsOffsetMs", nullptr, &dwType, reinterpret_cast<LPBYTE>(&dwVal), &dwSize) == ERROR_SUCCESS)
@@ -352,8 +384,12 @@ struct LightingConfig
             DWORD dwLyrics = lyricsEnabled ? 1u : 0u;
             RegSetValueExW(hLyricsKey, L"LyricsEnabled", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dwLyrics), sizeof(dwLyrics));
 
-            DWORD dwStyle = static_cast<DWORD>(lyricsStyle);
+            LyricsStyle persistedStyle = SanitizeLyricsStyle(static_cast<int32_t>(lyricsStyle));
+            DWORD dwStyle = static_cast<DWORD>(persistedStyle);
             RegSetValueExW(hLyricsKey, L"LyricsStyle", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dwStyle), sizeof(dwStyle));
+
+            DWORD dwEnhanced = (persistedStyle == LyricsStyle::Classic && lyricsClassicEnhanced) ? 1u : 0u;
+            RegSetValueExW(hLyricsKey, L"LyricsClassicEnhanced", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dwEnhanced), sizeof(dwEnhanced));
 
             DWORD dwOffset = static_cast<DWORD>(static_cast<int32_t>(std::clamp(lyricsOffsetMs, -60000, 60000)));
             RegSetValueExW(hLyricsKey, L"LyricsOffsetMs", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dwOffset), sizeof(dwOffset));
