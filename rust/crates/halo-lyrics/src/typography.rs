@@ -535,7 +535,8 @@ pub mod dwrite_engine {
     use std::sync::Arc;
     use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
     use windows::Win32::Graphics::Direct2D::{
-        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, ID2D1Brush, ID2D1RenderTarget,
+        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_DRAW_TEXT_OPTIONS_NONE, ID2D1Brush,
+        ID2D1RenderTarget,
     };
     use windows::Win32::Graphics::DirectWrite::{
         DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -588,6 +589,17 @@ pub mod dwrite_engine {
             default_brush: &ID2D1Brush,
             range_overrides: &[(u32, u32, &ID2D1Brush)],
         ) {
+            self.draw_isolated_with_options(rt, origin_dip, default_brush, range_overrides, true);
+        }
+
+        pub fn draw_isolated_with_options(
+            &self,
+            rt: &ID2D1RenderTarget,
+            origin_dip: (f32, f32),
+            default_brush: &ID2D1Brush,
+            range_overrides: &[(u32, u32, &ID2D1Brush)],
+            enable_color_font: bool,
+        ) {
             self.clear_effects();
             // SAFETY: Valid D2D render target + COM layout + active brushes on owning thread.
             unsafe {
@@ -613,10 +625,43 @@ pub mod dwrite_engine {
                     },
                     &self.layout,
                     default_brush,
-                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                    if enable_color_font {
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT
+                    } else {
+                        D2D1_DRAW_TEXT_OPTIONS_NONE
+                    },
                 );
             }
             self.clear_effects();
+        }
+
+        /// Queries exact DirectWrite hit-test rectangles for an arbitrary UTF-16 slice without re-shaping.
+        pub fn hit_test_slice(&self, utf16_start: u32, utf16_len: u32) -> Vec<RectF> {
+            if utf16_len == 0 || utf16_start >= self.utf16_len {
+                return Vec::new();
+            }
+            let clamped = utf16_len.min(self.utf16_len - utf16_start);
+            // SAFETY: Clamped UTF-16 bounds within this layout's immutable backing text.
+            unsafe { hit_test_range_rects(&self.layout, utf16_start, clamped) }
+        }
+
+        /// Queries caret `(x_dip, top_dip, height_dip)` at a UTF-16 offset without re-measuring.
+        pub fn caret_metrics_at(&self, utf16_pos: u32, is_trailing: bool) -> (f32, f32, f32) {
+            let clamped = utf16_pos.min(self.utf16_len);
+            let mut px = 0.0f32;
+            let mut py = 0.0f32;
+            let mut hm = DWRITE_HIT_TEST_METRICS::default();
+            // SAFETY: Valid COM layout pointer & writable local stack outputs.
+            let ok = unsafe {
+                self.layout
+                    .HitTestTextPosition(clamped, is_trailing, &mut px, &mut py, &mut hm)
+                    .is_ok()
+            };
+            if ok && hm.height > 0.0 {
+                (px, hm.top, hm.height)
+            } else {
+                (0.0, 0.0, self.overall_bounds.height.max(18.0))
+            }
         }
     }
 
