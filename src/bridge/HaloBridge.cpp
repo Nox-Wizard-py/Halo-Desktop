@@ -398,6 +398,11 @@ bool HaloBridge::SetLyricsStyle(int32_t styleKind) noexcept
     return halo_bridge_set_lyrics_style(styleKind) == HALO_BRIDGE_OK;
 }
 
+bool HaloBridge::SetClassicEnhanced(bool enabled) noexcept
+{
+    return halo_bridge_set_classic_enhanced(enabled ? 1 : 0) == HALO_BRIDGE_OK;
+}
+
 bool HaloBridge::UpdateLyricsOverlay(uint64_t nowMonotonicNs) noexcept
 {
     return halo_bridge_update_lyrics_overlay(nowMonotonicNs) == HALO_BRIDGE_OK;
@@ -477,6 +482,18 @@ bool HaloBridge::GetSpectrumDiagnostics(HaloSpectrumDiagnostics& outDiag) const 
 bool HaloBridge::SetSpectrumDiagnosticSurface(bool enabled) noexcept
 {
     return halo_bridge_set_spectrum_diagnostic_surface(enabled ? 1 : 0) == HALO_BRIDGE_OK;
+}
+
+bool HaloBridge::SetMirageDiagnosticMode(int32_t styleId, bool classicEnhanced) noexcept
+{
+    return halo_bridge_set_mirage_diagnostic_mode(styleId, classicEnhanced ? 1 : 0) == HALO_BRIDGE_OK;
+}
+
+bool HaloBridge::GetMirageDiagnostics(HaloMirageDiagnostics& outDiag) const noexcept
+{
+    outDiag = {};
+    outDiag.struct_size = sizeof(HaloMirageDiagnostics);
+    return halo_bridge_get_mirage_diagnostics(&outDiag) == HALO_BRIDGE_OK;
 }
 
 HaloBridgeStatus HaloBridge::SubmitSyntheticLyrics(uint64_t trackGeneration,
