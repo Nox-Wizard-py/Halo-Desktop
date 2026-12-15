@@ -49,7 +49,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_DISPLAYCHANGE,
     WM_DPICHANGED, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_SETTINGCHANGE, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 #[cfg_attr(debug_assertions, allow(unused_imports))]
@@ -231,7 +231,9 @@ impl GpuPresentationContext {
         // SAFETY: Executed on dedicated STA Win32 thread; COM/Win32 resources released cleanly on Drop.
         unsafe {
             let hinst = GetModuleHandleW(None).unwrap_or_default();
+            // HTTRANSPARENT only continues hit testing within the same thread.
             let ex_style = WS_EX_NOREDIRECTIONBITMAP
+                | WS_EX_LAYERED
                 | WS_EX_TRANSPARENT
                 | WS_EX_TOPMOST
                 | WS_EX_NOACTIVATE
@@ -260,6 +262,15 @@ impl GpuPresentationContext {
                 return Err(InitFailure {
                     reason: FallbackReason::HardwareAndWarpFailed,
                     hr_code: -1,
+                });
+            }
+
+            use windows::Win32::UI::WindowsAndMessaging::{LWA_ALPHA, SetLayeredWindowAttributes};
+            if let Err(err) = SetLayeredWindowAttributes(hwnd, Default::default(), 255, LWA_ALPHA) {
+                let _ = DestroyWindow(hwnd);
+                return Err(InitFailure {
+                    reason: FallbackReason::HardwareAndWarpFailed,
+                    hr_code: err.code().0,
                 });
             }
 
@@ -556,7 +567,7 @@ impl GpuPresentationContext {
         // SAFETY: Reads Win32 style flags and display affinity on owned HWND.
         unsafe {
             let ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
-            let has_trans = (ex & WS_EX_TRANSPARENT.0) != 0;
+            let has_trans = (ex & WS_EX_TRANSPARENT.0) != 0 && (ex & WS_EX_LAYERED.0) != 0;
             let has_noact = (ex & WS_EX_NOACTIVATE.0) != 0;
             let mut affinity = 0u32;
             let capture_ok = if GetWindowDisplayAffinity(self.hwnd, &mut affinity).is_ok() {
@@ -676,19 +687,22 @@ impl GpuPresentationContext {
             };
         }
 
-        let cpu_t0 = qpc_now();
-        let (geom, rows): (ClassicBoxGeometry, Vec<PreparedRow>) =
-            build_classic_geometry(self.hwnd, &self.dwrite, &self.brushes, content);
-
-        // Drain initial waitable latency token once before subsequent Wait-and-Draw frames.
+        // Drain initial waitable latency token BEFORE starting CPU render submission timer.
+        let mut waitable_us = 0u64;
         if self.has_presented_first_frame
             && let Some(waitable) = self.waitable_handle
         {
+            let wt0 = qpc_now();
             // SAFETY: Non-infinite bounded wait preventing runaway present backlog.
             unsafe {
                 let _ = WaitForSingleObjectEx(waitable, 32, false);
             }
+            waitable_us = qpc_elapsed_us(wt0, qpc_now(), qpc_freq);
         }
+
+        let cpu_t0 = qpc_now();
+        let (geom, rows): (ClassicBoxGeometry, Vec<PreparedRow>) =
+            build_classic_geometry(self.hwnd, &self.dwrite, &self.brushes, content);
 
         if let Err(hr) = self.resize_if_needed(geom.width_px, geom.height_px, geom.dpi, faults) {
             if is_device_lost_hr(hr) {
@@ -746,13 +760,53 @@ impl GpuPresentationContext {
 
             PresentOutcome::Presented {
                 cpu_render_us: qpc_elapsed_us(cpu_t0, cpu_t1, qpc_freq),
-                present_wait_us: qpc_elapsed_us(present_t0, present_t1, qpc_freq),
+                present_wait_us: waitable_us
+                    .saturating_add(qpc_elapsed_us(present_t0, present_t1, qpc_freq)),
             }
         }
     }
 
+    /// Queries the monitor rect (`rcMonitor` when `fullscreen`, `rcWork` otherwise) & DPI for `hwnd`.
+    pub fn query_monitor_rect(hwnd: HWND, fullscreen: bool) -> (i32, i32, i32, i32, f32) {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+            MonitorFromWindow,
+        };
+        use windows::Win32::UI::HiDpi::GetDpiForWindow;
+        // SAFETY: Standard Win32 monitor & DPI queries.
+        unsafe {
+            let hmon = if !hwnd.0.is_null() {
+                MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY)
+            } else {
+                MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+            };
+            let mut mi = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let (l, t, w, h) = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                let r = if fullscreen { mi.rcMonitor } else { mi.rcWork };
+                (
+                    r.left,
+                    r.top,
+                    (r.right - r.left).max(640),
+                    (r.bottom - r.top).max(480),
+                )
+            } else {
+                (0, 0, 1920, 1080)
+            };
+            let dpi = if !hwnd.0.is_null() {
+                GetDpiForWindow(hwnd).max(96) as f32
+            } else {
+                96.0
+            };
+            (l, t, w, h, dpi)
+        }
+    }
+
     /// Presents an arbitrary Direct2D surface onto the composition swapchain cleanly for diagnostic
-    /// verification and future animated Stage 3/4 styles (preserving waitable/resize/device-loss rules).
+    /// verification and animated Stage 3/4 styles (preserving waitable/resize/device-loss rules).
     pub fn render_and_present_custom<F>(
         &mut self,
         rect_px: (i32, i32, i32, i32),
@@ -770,6 +824,49 @@ impl GpuPresentationContext {
             f32,
         ),
     {
+        let mut unused = ();
+        self.render_and_present_frame(
+            rect_px,
+            faults,
+            qpc_freq,
+            &mut unused,
+            |_, _, _, _, _, _| false,
+            |_, d3d_dev, d3d_ctx, d2d_fac, d2d_dc, d2d_rt, dpi| {
+                draw_fn(d3d_dev, d3d_ctx, d2d_fac, d2d_dc, d2d_rt, dpi);
+            },
+        )
+    }
+
+    /// Two-phase GPU present supporting offscreen pre-`BeginDraw` resource baking (`prepare_fn`)
+    /// followed by swapchain target binding & `BeginDraw/EndDraw` (`draw_fn`).
+    pub fn render_and_present_frame<U, P, D>(
+        &mut self,
+        rect_px: (i32, i32, i32, i32),
+        faults: &mut FaultInjectionController,
+        qpc_freq: u64,
+        user_ctx: &mut U,
+        mut prepare_fn: P,
+        mut draw_fn: D,
+    ) -> PresentOutcome
+    where
+        P: FnMut(
+            &mut U,
+            &ID3D11Device,
+            &ID3D11DeviceContext,
+            &ID2D1Factory1,
+            &ID2D1DeviceContext,
+            f32,
+        ) -> bool,
+        D: FnMut(
+            &mut U,
+            &ID3D11Device,
+            &ID3D11DeviceContext,
+            &ID2D1Factory1,
+            &ID2D1DeviceContext,
+            &ID2D1RenderTarget,
+            f32,
+        ),
+    {
         if faults.take_if(GpuFaultInjection::ForceDeviceRemovedOnce)
             || faults.take_if(GpuFaultInjection::ForceDeviceRemovedPersistent)
         {
@@ -779,20 +876,23 @@ impl GpuPresentationContext {
             };
         }
 
+        let mut waitable_us = 0u64;
+        if self.has_presented_first_frame
+            && let Some(waitable) = self.waitable_handle
+        {
+            let wt0 = qpc_now();
+            // SAFETY: Non-infinite bounded wait preventing runaway present backlog.
+            unsafe {
+                let _ = WaitForSingleObjectEx(waitable, 32, false);
+            }
+            waitable_us = qpc_elapsed_us(wt0, qpc_now(), qpc_freq);
+        }
+
         let cpu_t0 = qpc_now();
         // SAFETY: Queries monitor DPI for owned HWND on dedicated overlay thread.
         let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(self.hwnd) as f32 }.max(96.0);
         let target_w = rect_px.2.max(16);
         let target_h = rect_px.3.max(16);
-
-        if self.has_presented_first_frame
-            && let Some(waitable) = self.waitable_handle
-        {
-            // SAFETY: Non-infinite bounded wait preventing runaway present backlog.
-            unsafe {
-                let _ = WaitForSingleObjectEx(waitable, 32, false);
-            }
-        }
 
         if let Err(hr) = self.resize_if_needed(target_w, target_h, dpi, faults) {
             if is_device_lost_hr(hr) {
@@ -804,11 +904,30 @@ impl GpuPresentationContext {
             return PresentOutcome::TransientFailure;
         }
 
+        // Pre-BeginDraw phase permits offscreen `SetTarget` baking (WordGlowCache / SettledCardCache).
+        let rebound_needed = prepare_fn(
+            user_ctx,
+            &self.d3d_device,
+            &self.d3d_context,
+            &self.d2d_factory,
+            &self.d2d_dc,
+            dpi,
+        );
+        if rebound_needed && let Some(target) = &self.d2d_target_bitmap {
+            // SAFETY: Reattaches primary composition backbuffer before main BeginDraw().
+            unsafe {
+                if let Ok(img) = target.cast::<windows::Win32::Graphics::Direct2D::ID2D1Image>() {
+                    self.d2d_dc.SetTarget(&img);
+                }
+            }
+        }
+
         // SAFETY: All COM pointers are owned exclusively by this dedicated thread.
         unsafe {
             self.d2d_rt.SetDpi(dpi, dpi);
             self.d2d_rt.BeginDraw();
             draw_fn(
+                user_ctx,
                 &self.d3d_device,
                 &self.d3d_context,
                 &self.d2d_factory,
@@ -857,7 +976,8 @@ impl GpuPresentationContext {
 
             PresentOutcome::Presented {
                 cpu_render_us: qpc_elapsed_us(cpu_t0, cpu_t1, qpc_freq),
-                present_wait_us: qpc_elapsed_us(present_t0, present_t1, qpc_freq),
+                present_wait_us: waitable_us
+                    .saturating_add(qpc_elapsed_us(present_t0, present_t1, qpc_freq)),
             }
         }
     }
