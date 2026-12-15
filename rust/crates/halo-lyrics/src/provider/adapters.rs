@@ -1269,15 +1269,46 @@ mod tests {
                 Ok(Ok(doc)) => {
                     any_ok = true;
                     eprintln!(
-                        "[PROVIDER OK] {:<14} | {:>7.2} ms | format={:?} quality={:?} lines={} conf={:.2} attr={:?}",
+                        "[PROVIDER OK] {:<14} | {:>7.2} ms | format={:?} quality={:?} prov={:?} lines={} conf={:.2} attr={:?}",
                         p.id().as_str(),
                         elapsed_ms,
                         doc.format,
                         doc.sync_quality,
+                        doc.timing_provenance,
                         doc.lines.len(),
                         doc.match_confidence,
                         doc.attribution.as_ref().map(|a| a.display_name.as_str()),
                     );
+                    if let Some(sample) = doc
+                        .lines
+                        .iter()
+                        .find(|l| l.tokens.len() > 2)
+                        .or_else(|| doc.lines.iter().find(|l| !l.tokens.is_empty()))
+                    {
+                        let units = crate::style_renderer::build_word_reveal_units(sample);
+                        eprintln!(
+                            "  sample line text={:?} tokens={} prov={:?} units={}",
+                            sample.text,
+                            sample.tokens.len(),
+                            sample.tokens_provenance,
+                            units.len()
+                        );
+                        for (ti, tok) in sample.tokens.iter().take(6).enumerate() {
+                            eprintln!(
+                                "    tok[{ti}]: start={} end={:?} syl={} text={:?}",
+                                tok.start_ms, tok.end_ms, tok.is_syllable, tok.text
+                            );
+                        }
+                        for (ui, u) in units.iter().take(6).enumerate() {
+                            eprintln!(
+                                "    unit[{ui}]: start={} utf16=({},{}) text={:?}",
+                                u.start_ms,
+                                u.utf16_start,
+                                u.utf16_len,
+                                sample.text.get(u.byte_start..u.byte_end)
+                            );
+                        }
+                    }
                 }
                 Ok(Err(e)) => {
                     eprintln!(
