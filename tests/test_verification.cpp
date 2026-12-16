@@ -2703,7 +2703,7 @@ void TestStage3MirageStylesAndProfiling()
 
 void TestStage3MirageHotfixStyleSelectorAndEscPriority()
 {
-    std::cout << "[Test 25] Running Stage 3.1 Mirage Hotfix: Studio Dropdown, Production Styles & ESC Hierarchy...\n";
+    std::cout << "[Test 25] Running Stage 3.1 Mirage Hotfix: Studio Style Chooser, Production Styles & ESC Hierarchy...\n";
     using namespace lumn::settings;
     using namespace lumn::platform;
     using namespace lumn::ui;
@@ -2800,7 +2800,7 @@ void TestStage3MirageHotfixStyleSelectorAndEscPriority()
         }
     }
 
-    // 4. Studio dropdown interaction & ESC closes dropdown before hiding Studio
+    // 4. Studio style chooser pill clicks & single-ESC hiding Studio
     std::cout << "  -> Check 1..3 (truth table, 3x ESC, registry roundtrip) passed.\n";
     LightingConfig studioCfg;
     LightingStudioWindow studio;
@@ -2814,25 +2814,49 @@ void TestStage3MirageHotfixStyleSelectorAndEscPriority()
         ++styleCbCount;
     });
     studio.Show();
-    studio.SetStyleDropdownOpen(true);
-    if (!studio.IsStyleDropdownOpen()) std::abort();
-    SendMessageW(studio.GetHandle(), WM_KEYDOWN, VK_ESCAPE, 0);
-    if (studio.IsStyleDropdownOpen() || !studio.IsVisible()) std::abort(); // First ESC closed menu only
-    studio.SelectLyricsMode(LyricsStyle::NativeNotifs, false);
+    // Click each pill button in DIPs scaled to the window DPI:
+    // Row 1 (y=209): Classic (~89), Classic Enhanced (~220), Code (~351)
+    // Row 2 (y=245): Native Design (~122), Native Notifs (~318)
+    const UINT studioDpi = GetDpiForWindow(studio.GetHandle());
+    const float dpiScale = static_cast<float>(studioDpi > 0 ? studioDpi : 96u) / 96.0f;
+    auto clickDip = [&](float dipX, float dipY) {
+        LPARAM lp = MAKELPARAM(static_cast<int>(dipX * dpiScale + 0.5f), static_cast<int>(dipY * dpiScale + 0.5f));
+        SendMessageW(studio.GetHandle(), WM_LBUTTONDOWN, MK_LBUTTON, lp);
+        SendMessageW(studio.GetHandle(), WM_LBUTTONUP, 0, lp);
+    };
+    clickDip(318.0f, 245.0f); // Native Notifs
     if (styleCbCount != 1 || cbStyle != LyricsStyle::NativeNotifs || cbEnh ||
         studioCfg.lyricsStyle != LyricsStyle::NativeNotifs)
     {
         std::abort();
     }
-    studio.SelectLyricsMode(LyricsStyle::Classic, true);
+    clickDip(220.0f, 209.0f); // Classic Enhanced
     if (styleCbCount != 2 || cbStyle != LyricsStyle::Classic || !cbEnh || !studioCfg.lyricsClassicEnhanced)
     {
         std::abort();
     }
+    clickDip(122.0f, 245.0f); // Native Design
+    if (styleCbCount != 3 || cbStyle != LyricsStyle::NativeDesign || cbEnh ||
+        studioCfg.lyricsStyle != LyricsStyle::NativeDesign)
+    {
+        std::abort();
+    }
+    clickDip(351.0f, 209.0f); // Code
+    if (styleCbCount != 4 || cbStyle != LyricsStyle::Code || cbEnh ||
+        studioCfg.lyricsStyle != LyricsStyle::Code)
+    {
+        std::abort();
+    }
+    clickDip(89.0f, 209.0f); // Classic
+    if (styleCbCount != 5 || cbStyle != LyricsStyle::Classic || cbEnh ||
+        studioCfg.lyricsStyle != LyricsStyle::Classic || studioCfg.lyricsClassicEnhanced)
+    {
+        std::abort();
+    }
     SendMessageW(studio.GetHandle(), WM_KEYDOWN, VK_ESCAPE, 0);
-    if (studio.IsVisible()) std::abort(); // Second ESC hid Studio cleanly
+    if (studio.IsVisible()) std::abort(); // Single ESC hid Studio cleanly
     studio.Shutdown();
-    std::cout << "  -> Check 4 (Studio dropdown & double-ESC) passed.\n";
+    std::cout << "  -> Check 4 (Studio pill chooser clicks & single-ESC) passed.\n";
 
     // 5. Production style switching (without diagnostic overrides), fullscreen <-> compact transition,
     //    ESC dismissal isolation across Window + HaloBridge, and track-change non-reopen.
@@ -2986,7 +3010,7 @@ void TestStage3MirageHotfixStyleSelectorAndEscPriority()
     bridge.Shutdown();
     std::cout << "  -> Check 5c (dismissal, track-change non-reopen, reopen & shutdown) passed.\n";
     origCfg.Save();
-    std::cout << "  -> PASSED: Stage 3.1 Mirage Hotfix style dropdown, production selection & ESC hierarchy verified.\n\n";
+    std::cout << "  -> PASSED: Stage 3.1 Mirage Hotfix style chooser, production selection & ESC hierarchy verified.\n\n";
 }
 
 int main()
