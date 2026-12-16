@@ -62,8 +62,6 @@ public:
     void ToggleLyricsEnabled();
     void ToggleEdgeLightingEnabled();
     void SelectLyricsMode(settings::LyricsStyle style, bool classicEnhanced = false);
-    bool IsStyleDropdownOpen() const noexcept { return m_styleDropdownOpen; }
-    void SetStyleDropdownOpen(bool open);
 
     HWND GetHandle() const noexcept { return m_hWnd; }
 
@@ -76,7 +74,6 @@ private:
     void Render();
 
     void RenderLyricsSection();
-    void RenderStyleDropdownPopup();
     void RenderPlasmaSection();
     void RenderMediaCardSection();
     void RenderToggleSwitch(float x, float y, bool enabled);
@@ -106,8 +103,6 @@ private:
     std::function<void(bool)> m_onEdgeLightingToggled;
     std::function<void(int)> m_onLyricsOffsetChanged;
     std::function<void(settings::LyricsStyle, bool)> m_onLyricsStyleChanged;
-    bool m_styleDropdownOpen = false;
-    int m_hoveredDropdownIndex = -1;
     media::RimPalette m_artworkPalette;
     LyricsPanelState m_lyricsState;
     uint64_t m_uploadedArtworkGen = 0;
