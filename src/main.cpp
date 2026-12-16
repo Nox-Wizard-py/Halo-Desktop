@@ -507,14 +507,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
             updateAODMode(lumn::settings::AODMode::None);
             break;
         case lumn::platform::EscDismissTarget::Studio:
-            if (lightingStudio.IsStyleDropdownOpen())
-            {
-                lightingStudio.SetStyleDropdownOpen(false);
-            }
-            else
-            {
-                lightingStudio.Hide();
-            }
+            lightingStudio.Hide();
             break;
         case lumn::platform::EscDismissTarget::MediaCard:
             mediaCard.Hide();
