@@ -22,6 +22,7 @@ pub enum MirageStyleSelection {
     Code = 4,
     NativeDesign = 5,
     NativeNotifs = 6,
+    Constellation = 7,
 }
 
 impl MirageStyleSelection {
@@ -32,6 +33,7 @@ impl MirageStyleSelection {
             } else {
                 Self::ClassicDiscrete
             }),
+            1 => Some(Self::Constellation),
             4 => Some(Self::Code),
             5 => Some(Self::NativeDesign),
             6 => Some(Self::NativeNotifs),
@@ -43,6 +45,7 @@ impl MirageStyleSelection {
         match raw.trim().to_ascii_lowercase().as_str() {
             "classic" | "classic-v01" => Some(Self::ClassicDiscrete),
             "classic-enhanced" | "enhanced" => Some(Self::ClassicEnhanced),
+            "constellation" => Some(Self::Constellation),
             "code" => Some(Self::Code),
             "native-design" | "nativedesign" => Some(Self::NativeDesign),
             "native-notifs" | "nativenotifs" => Some(Self::NativeNotifs),
@@ -53,6 +56,7 @@ impl MirageStyleSelection {
     pub const fn style_id(self) -> LyricsRenderStyle {
         match self {
             Self::ClassicDiscrete | Self::ClassicEnhanced => LyricsRenderStyle::Classic,
+            Self::Constellation => LyricsRenderStyle::Constellation,
             Self::Code => LyricsRenderStyle::Code,
             Self::NativeDesign => LyricsRenderStyle::NativeDesign,
             Self::NativeNotifs => LyricsRenderStyle::NativeNotifs,
