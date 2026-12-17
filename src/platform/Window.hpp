@@ -40,6 +40,35 @@ inline EscDismissTarget ResolveEscDismissTarget(
     return EscDismissTarget::None;
 }
 
+// Returns true when another visible WS_EX_TOPMOST window in this process sits above `hwnd`.
+inline bool HasOwnTopmostWindowAbove(HWND hwnd, HWND allowedAbove = nullptr) noexcept
+{
+    if (!hwnd || !IsWindowVisible(hwnd)) return false;
+    const DWORD selfPid = GetCurrentProcessId();
+    for (HWND prev = GetWindow(hwnd, GW_HWNDPREV); prev; prev = GetWindow(prev, GW_HWNDPREV))
+    {
+        if (prev == allowedAbove || !IsWindowVisible(prev)) continue;
+        if ((GetWindowLongW(prev, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) continue;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(prev, &pid);
+        if (pid == selfPid) return true;
+    }
+    return false;
+}
+
+// Keep Halo topmost stack ordered bottom-to-top: Fullscreen Lyrics/AOD < Media Card < Edge Lighting.
+inline void MaintainOverlayTopmostOrder(HWND mediaCardHwnd, HWND plasmaHwnd) noexcept
+{
+    if (HasOwnTopmostWindowAbove(mediaCardHwnd, plasmaHwnd))
+    {
+        SetWindowPos(mediaCardHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    if (HasOwnTopmostWindowAbove(plasmaHwnd))
+    {
+        SetWindowPos(plasmaHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
 class Window
 {
 public:
