@@ -88,3 +88,16 @@ scratch/Lumn_x86_64
 *.log
 # Project Prism - private research
 /Prism-Research/
+
+# Markdown documentation, images & video artifacts
+*.md
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.webp
+*.mp4
+
+# Local agent config & capture timing logs
+/.codex/
+/docs/mirror/*.csv
