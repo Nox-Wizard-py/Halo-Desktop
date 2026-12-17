@@ -146,6 +146,7 @@ void Window::Show()
     if (m_hwnd)
     {
         ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
+        SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         if (!m_escHotkeyManagedByApp)
         {
             SetEscapeHotkeyActive(true);
