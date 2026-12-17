@@ -101,3 +101,4 @@ scratch/Lumn_x86_64
 # Local agent config & capture timing logs
 /.codex/
 /docs/mirror/*.csv
+/docs/mirror/*.csv
