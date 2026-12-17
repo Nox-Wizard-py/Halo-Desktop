@@ -43,12 +43,16 @@ impl LyricsRenderStyle {
     pub fn is_implemented(self) -> bool {
         matches!(
             self,
-            Self::Classic | Self::Code | Self::NativeDesign | Self::NativeNotifs
+            Self::Classic
+                | Self::Constellation
+                | Self::Code
+                | Self::NativeDesign
+                | Self::NativeNotifs
         )
     }
 
-    /// Accepts production-enabled styles (`0=Classic`, `4=Code`, `5=NativeDesign`, `6=NativeNotifs`),
-    /// rejecting reserved unimplemented (`1..=3`) and unknown identifiers cleanly at trust boundaries.
+    /// Accepts production-enabled styles (`0=Classic`, `1=Constellation`, `4=Code`, `5=NativeDesign`, `6=NativeNotifs`),
+    /// rejecting reserved unimplemented (`2..=3`) and unknown identifiers cleanly at trust boundaries.
     pub fn from_raw(value: i32) -> Option<Self> {
         Self::from_reserved_id(value).filter(|s| s.is_implemented())
     }
@@ -1672,12 +1676,12 @@ mod tests {
     #[test]
     fn style_registry_reserves_seven_ids_but_allows_only_classic() {
         assert_eq!(LyricsRenderStyle::Classic as i32, 0);
-        for implemented_id in [0, 4, 5, 6] {
+        for implemented_id in [0, 1, 4, 5, 6] {
             let parsed = LyricsRenderStyle::from_raw(implemented_id).expect("implemented style");
             assert!(parsed.is_implemented());
             assert_eq!(parsed as i32, implemented_id);
         }
-        for reserved_id in 1..=3 {
+        for reserved_id in 2..=3 {
             let parsed = LyricsRenderStyle::from_reserved_id(reserved_id).expect("reserved id");
             assert!(!parsed.is_implemented());
             assert_eq!(LyricsRenderStyle::from_raw(reserved_id), None);
