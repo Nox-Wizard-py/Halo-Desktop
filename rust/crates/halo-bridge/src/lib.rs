@@ -830,6 +830,7 @@ fn query_overlay_sync_eval(expected_epoch: u64, now_ns: u64) -> SyncEvalResult {
         let eval = SyncEvalResult {
             track_generation: active_gen,
             doc_revision: state.doc_revision,
+            seek_epoch: est.seek_epoch,
             effective_offset_ms: state.sync_engine.total_offset_ms(),
             source_state,
             is_advancing: est.is_advancing,
@@ -2641,14 +2642,14 @@ mod tests {
             HaloBridgeStatus::Ok as i32
         );
 
-        // Reserved unimplemented styles 1..=3 must be rejected; implemented styles 0, 4, 5, 6 succeed.
-        for reserved_id in 1..=3 {
+        // Reserved unimplemented styles 2..=3 must be rejected; implemented styles 0, 1, 4, 5, 6 succeed.
+        for reserved_id in 2..=3 {
             assert_eq!(
                 halo_bridge_set_lyrics_style(reserved_id),
                 HaloBridgeStatus::InvalidArgument as i32
             );
         }
-        for implemented_id in [0, 4, 5, 6] {
+        for implemented_id in [0, 1, 4, 5, 6] {
             assert_eq!(
                 halo_bridge_set_lyrics_style(implemented_id),
                 HaloBridgeStatus::Ok as i32
@@ -2663,7 +2664,7 @@ mod tests {
             HaloBridgeStatus::Ok as i32
         );
         assert_eq!(halo_bridge_set_lyrics_style(0), HaloBridgeStatus::Ok as i32);
-        for implemented_id in [0, 4, 5, 6] {
+        for implemented_id in [0, 1, 4, 5, 6] {
             assert_eq!(
                 halo_bridge_set_lyrics_style(implemented_id),
                 HaloBridgeStatus::Ok as i32
@@ -2988,14 +2989,14 @@ mod tests {
             HaloBridgeStatus::Ok as i32
         );
 
-        // Public selector accepts implemented styles (0, 4, 5, 6) and rejects reserved 1..=3.
-        for unimpl_id in 1..=3 {
+        // Public selector accepts implemented styles (0, 1, 4, 5, 6) and rejects reserved 2..=3.
+        for unimpl_id in 2..=3 {
             assert_eq!(
                 halo_bridge_set_lyrics_style(unimpl_id),
                 HaloBridgeStatus::InvalidArgument as i32
             );
         }
-        for impl_id in [0, 4, 5, 6] {
+        for impl_id in [0, 1, 4, 5, 6] {
             assert_eq!(
                 halo_bridge_set_lyrics_style(impl_id),
                 HaloBridgeStatus::Ok as i32
@@ -3010,7 +3011,7 @@ mod tests {
             HaloBridgeStatus::Ok as i32
         );
         assert_eq!(halo_bridge_set_lyrics_style(0), HaloBridgeStatus::Ok as i32);
-        for impl_id in [0, 4, 5, 6] {
+        for impl_id in [0, 1, 4, 5, 6] {
             assert_eq!(
                 halo_bridge_set_lyrics_style(impl_id),
                 HaloBridgeStatus::Ok as i32
@@ -3026,9 +3027,9 @@ mod tests {
         );
         assert_eq!(halo_bridge_set_lyrics_style(0), HaloBridgeStatus::Ok as i32);
 
-        // Diagnostic selector accepts 0 (classic/enhanced), 4 (Code), 5 (NativeDesign), 6 (NativeNotifs),
-        // and rejects reserved GPU-shader IDs 1..=3 cleanly.
-        for bad_diag in [1, 2, 3, 99] {
+        // Diagnostic selector accepts 0 (classic/enhanced), 1 (Constellation), 4 (Code), 5 (NativeDesign), 6 (NativeNotifs),
+        // and rejects reserved GPU-shader IDs 2..=3 cleanly.
+        for bad_diag in [2, 3, 99] {
             assert_eq!(
                 halo_bridge_set_mirage_diagnostic_mode(bad_diag, 0),
                 HaloBridgeStatus::InvalidArgument as i32
@@ -3079,6 +3080,7 @@ mod tests {
         if matches!(ov.active_backend, 1 | 2) {
             for (style_id, enhanced, expected_mode) in [
                 (0, 1u8, 1i32),
+                (1, 0u8, 7i32),
                 (4, 0u8, 4i32),
                 (6, 0u8, 6i32),
                 (5, 0u8, 5i32),
@@ -3119,6 +3121,58 @@ mod tests {
             halo_bridge_set_mirage_diagnostic_mode(-1, 0),
             HaloBridgeStatus::Ok as i32
         );
+
+        // Phase 2D.4.1C: 30+ consecutive mid-song restarts back to 0:00 (same track_generation)
+        // plus backward/forward & paused seeks must immediately reset position and Constellation state.
+        assert_eq!(halo_bridge_set_lyrics_style(1), HaloBridgeStatus::Ok as i32);
+        let mut seq = snap.snapshot_seq;
+        let mut base_t = monotonic_now_ns();
+        for restart_idx in 0..32u64 {
+            seq += 1;
+            base_t += 200_000_000;
+            snap.snapshot_seq = seq;
+            snap.playback_status = HaloPlaybackStatus::Playing as i32;
+            snap.position_100ns = 55_000 * 10_000;
+            snap.observed_monotonic_ns = base_t;
+            snap.position_anchor_monotonic_ns = base_t;
+            snap.event_flags = HALO_EVENT_SEEK_DISCONTINUITY | HALO_EVENT_POSITION_UPDATE;
+            assert_eq!(
+                // SAFETY: Valid stack snapshot reference.
+                unsafe { halo_bridge_submit_snapshot(&snap) },
+                HaloBridgeStatus::Ok as i32
+            );
+
+            seq += 1;
+            base_t += 50_000_000;
+            snap.snapshot_seq = seq;
+            snap.playback_status = HaloPlaybackStatus::Playing as i32;
+            snap.position_100ns = 0;
+            snap.observed_monotonic_ns = base_t;
+            snap.position_anchor_monotonic_ns = base_t;
+            snap.event_flags = if restart_idx % 2 == 0 {
+                HALO_EVENT_SEEK_DISCONTINUITY | HALO_EVENT_POSITION_UPDATE
+            } else {
+                HALO_EVENT_POSITION_UPDATE
+            };
+            assert_eq!(
+                // SAFETY: Valid stack snapshot reference.
+                unsafe { halo_bridge_submit_snapshot(&snap) },
+                HaloBridgeStatus::Ok as i32
+            );
+            let eval_restart = query_overlay_sync_eval(
+                {
+                    let guard = BRIDGE_STATE.lock().unwrap();
+                    guard.as_ref().unwrap().init_epoch
+                },
+                base_t,
+            );
+            assert!(
+                eval_restart.effective_position_ms <= 500,
+                "restart #{restart_idx} failed to reset position: {}",
+                eval_restart.effective_position_ms
+            );
+        }
+
         assert_eq!(halo_bridge_shutdown(), HaloBridgeStatus::Ok as i32);
     }
 }
