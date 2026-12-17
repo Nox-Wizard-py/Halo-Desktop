@@ -734,6 +734,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
             }
         }
 
+        // Keep Edge Lighting above Media Card and fullscreen/compact Lyrics or AOD without steady-state SetWindowPos churn
+        lumn::platform::MaintainOverlayTopmostOrder(mediaCard.GetHandle(), window.GetHandle());
+
         // Phase 2B headless diagnostic trace (logs transitions or `--lyrics-diag` active lines).
         if (rustBridgeInitialized)
         {
