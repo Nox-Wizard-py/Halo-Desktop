@@ -2154,13 +2154,13 @@ void TestFirstLightUnifiedStudioAndClassicOverlay()
     if (!bridge.Initialize()) std::abort();
     if (bridge.QueryAbiVersion() != HALO_BRIDGE_ABI_VERSION) std::abort();
     if (!bridge.SetLyricsStyle(HALO_LYRICS_STYLE_CLASSIC)) std::abort();
-    // Stage 3.1 hotfix: reserved unimplemented styles 1..=3 and unknown IDs must reject cleanly;
-    // implemented production styles (0=Classic, 4=Code, 5=NativeDesign, 6=NativeNotifs) succeed.
-    for (int reservedStyle = HALO_LYRICS_STYLE_CONSTELLATION; reservedStyle <= HALO_LYRICS_STYLE_FISHEYE_VISUAL; ++reservedStyle)
+    // Stage 4.1: reserved unimplemented styles 2..=3 (Fisheye, Fisheye Visual) and unknown IDs must reject cleanly;
+    // implemented production styles (0=Classic, 1=Constellation, 4=Code, 5=NativeDesign, 6=NativeNotifs) succeed.
+    for (int reservedStyle = HALO_LYRICS_STYLE_FISHEYE; reservedStyle <= HALO_LYRICS_STYLE_FISHEYE_VISUAL; ++reservedStyle)
     {
         if (bridge.SetLyricsStyle(reservedStyle)) std::abort();
     }
-    for (int implStyle : { HALO_LYRICS_STYLE_CLASSIC, HALO_LYRICS_STYLE_CODE, HALO_LYRICS_STYLE_NATIVE_DESIGN, HALO_LYRICS_STYLE_NATIVE_NOTIFS })
+    for (int implStyle : { HALO_LYRICS_STYLE_CLASSIC, HALO_LYRICS_STYLE_CONSTELLATION, HALO_LYRICS_STYLE_CODE, HALO_LYRICS_STYLE_NATIVE_DESIGN, HALO_LYRICS_STYLE_NATIVE_NOTIFS })
     {
         if (!bridge.SetLyricsStyle(implStyle)) std::abort();
     }
@@ -2579,12 +2579,12 @@ void TestStage3MirageStylesAndProfiling()
     if (!bridge.Initialize()) std::abort();
     if (!bridge.SetOfflineMode(true)) std::abort();
 
-    // Reserved GPU-shader styles 1..=3 stay gated; Mirage styles 4..=6 are promoted to production selection.
-    for (int32_t s = HALO_LYRICS_STYLE_CONSTELLATION; s <= HALO_LYRICS_STYLE_FISHEYE_VISUAL; ++s)
+    // Reserved GPU-shader styles 2..=3 stay gated; Constellation (1) and Mirage styles 4..=6 are promoted to production selection.
+    for (int32_t s = HALO_LYRICS_STYLE_FISHEYE; s <= HALO_LYRICS_STYLE_FISHEYE_VISUAL; ++s)
     {
         if (bridge.SetLyricsStyle(s)) std::abort();
     }
-    for (int32_t s : { HALO_LYRICS_STYLE_CLASSIC, HALO_LYRICS_STYLE_CODE, HALO_LYRICS_STYLE_NATIVE_DESIGN, HALO_LYRICS_STYLE_NATIVE_NOTIFS })
+    for (int32_t s : { HALO_LYRICS_STYLE_CLASSIC, HALO_LYRICS_STYLE_CONSTELLATION, HALO_LYRICS_STYLE_CODE, HALO_LYRICS_STYLE_NATIVE_DESIGN, HALO_LYRICS_STYLE_NATIVE_NOTIFS })
     {
         if (!bridge.SetLyricsStyle(s)) std::abort();
     }
@@ -2636,6 +2636,7 @@ void TestStage3MirageStylesAndProfiling()
         struct ModeCase { int32_t id; bool enh; int32_t expect; const char* name; };
         const ModeCase cases[] = {
             { HALO_LYRICS_STYLE_CLASSIC, true, 1, "ClassicEnhanced" },
+            { HALO_LYRICS_STYLE_CONSTELLATION, false, 7, "Constellation" },
             { HALO_LYRICS_STYLE_CODE, false, 4, "Code" },
             { HALO_LYRICS_STYLE_NATIVE_NOTIFS, false, 6, "NativeNotifs" },
             { HALO_LYRICS_STYLE_NATIVE_DESIGN, false, 5, "NativeDesign" },
@@ -2786,7 +2787,7 @@ void TestStage3MirageHotfixStyleSelectorAndEscPriority()
         HKEY hLyrics = nullptr;
         if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\HaloDesktop\\Lyrics", 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hLyrics, nullptr) == ERROR_SUCCESS)
         {
-            DWORD badStyle = static_cast<DWORD>(HALO_LYRICS_STYLE_CONSTELLATION);
+            DWORD badStyle = static_cast<DWORD>(HALO_LYRICS_STYLE_FISHEYE);
             RegSetValueExW(hLyrics, L"LyricsStyle", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&badStyle), sizeof(badStyle));
             DWORD enh = 1;
             RegSetValueExW(hLyrics, L"LyricsClassicEnhanced", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&enh), sizeof(enh));
@@ -2815,8 +2816,8 @@ void TestStage3MirageHotfixStyleSelectorAndEscPriority()
     });
     studio.Show();
     // Click each pill button in DIPs scaled to the window DPI:
-    // Row 1 (y=209): Classic (~89), Classic Enhanced (~220), Code (~351)
-    // Row 2 (y=245): Native Design (~122), Native Notifs (~318)
+    // Row 1 (y=209): Classic (~89), Classic Enhanced (~220), Constellation (~351)
+    // Row 2 (y=245): Code (~89), Native Design (~220), Native Notifs (~351)
     const UINT studioDpi = GetDpiForWindow(studio.GetHandle());
     const float dpiScale = static_cast<float>(studioDpi > 0 ? studioDpi : 96u) / 96.0f;
     auto clickDip = [&](float dipX, float dipY) {
@@ -2824,7 +2825,7 @@ void TestStage3MirageHotfixStyleSelectorAndEscPriority()
         SendMessageW(studio.GetHandle(), WM_LBUTTONDOWN, MK_LBUTTON, lp);
         SendMessageW(studio.GetHandle(), WM_LBUTTONUP, 0, lp);
     };
-    clickDip(318.0f, 245.0f); // Native Notifs
+    clickDip(351.0f, 245.0f); // Native Notifs
     if (styleCbCount != 1 || cbStyle != LyricsStyle::NativeNotifs || cbEnh ||
         studioCfg.lyricsStyle != LyricsStyle::NativeNotifs)
     {
@@ -2835,20 +2836,26 @@ void TestStage3MirageHotfixStyleSelectorAndEscPriority()
     {
         std::abort();
     }
-    clickDip(122.0f, 245.0f); // Native Design
+    clickDip(220.0f, 245.0f); // Native Design
     if (styleCbCount != 3 || cbStyle != LyricsStyle::NativeDesign || cbEnh ||
         studioCfg.lyricsStyle != LyricsStyle::NativeDesign)
     {
         std::abort();
     }
-    clickDip(351.0f, 209.0f); // Code
+    clickDip(89.0f, 245.0f); // Code
     if (styleCbCount != 4 || cbStyle != LyricsStyle::Code || cbEnh ||
         studioCfg.lyricsStyle != LyricsStyle::Code)
     {
         std::abort();
     }
+    clickDip(351.0f, 209.0f); // Constellation
+    if (styleCbCount != 5 || cbStyle != LyricsStyle::Constellation || cbEnh ||
+        studioCfg.lyricsStyle != LyricsStyle::Constellation)
+    {
+        std::abort();
+    }
     clickDip(89.0f, 209.0f); // Classic
-    if (styleCbCount != 5 || cbStyle != LyricsStyle::Classic || cbEnh ||
+    if (styleCbCount != 6 || cbStyle != LyricsStyle::Classic || cbEnh ||
         studioCfg.lyricsStyle != LyricsStyle::Classic || studioCfg.lyricsClassicEnhanced)
     {
         std::abort();
@@ -2924,6 +2931,7 @@ void TestStage3MirageHotfixStyleSelectorAndEscPriority()
     {
         struct ProdCase { int32_t styleId; bool enh; int32_t expectedMode; };
         const ProdCase prodCases[] = {
+            { HALO_LYRICS_STYLE_CONSTELLATION, false, 7 }, // Compact -> Fullscreen Constellation
             { HALO_LYRICS_STYLE_CODE, false, 4 },
             { HALO_LYRICS_STYLE_CLASSIC, false, 0 }, // Fullscreen -> Compact transition
             { HALO_LYRICS_STYLE_NATIVE_DESIGN, false, 5 }, // Compact -> Fullscreen transition
@@ -2944,6 +2952,34 @@ void TestStage3MirageHotfixStyleSelectorAndEscPriority()
                 std::this_thread::sleep_for(std::chrono::milliseconds(15));
             }
             if (md.active_mirage_mode != pc.expectedMode) std::abort();
+        }
+        // Constellation 30 consecutive mid-song restarts + paused seek verification
+        if (!bridge.SetLyricsStyle(HALO_LYRICS_STYLE_CONSTELLATION)) std::abort();
+        for (int rIdx = 0; rIdx < 30; ++rIdx)
+        {
+            snap.snapshot_seq += 1;
+            snap.playback_status = HALO_PLAYBACK_PLAYING;
+            snap.position_100ns = 55LL * 10'000'000LL;
+            snap.event_flags = HALO_EVENT_SEEK_DISCONTINUITY | HALO_EVENT_POSITION_UPDATE;
+            snap.observed_monotonic_ns = halo_bridge_monotonic_now_ns();
+            snap.position_anchor_monotonic_ns = snap.observed_monotonic_ns;
+            if (bridge.SubmitRawSnapshot(snap) != HALO_BRIDGE_OK) std::abort();
+
+            snap.snapshot_seq += 1;
+            snap.position_100ns = 0;
+            snap.event_flags = (rIdx % 2 == 0)
+                ? (HALO_EVENT_SEEK_DISCONTINUITY | HALO_EVENT_POSITION_UPDATE)
+                : HALO_EVENT_POSITION_UPDATE;
+            snap.observed_monotonic_ns = halo_bridge_monotonic_now_ns();
+            snap.position_anchor_monotonic_ns = snap.observed_monotonic_ns;
+            if (bridge.SubmitRawSnapshot(snap) != HALO_BRIDGE_OK) std::abort();
+
+            HaloLyricsState restartState{};
+            if (!bridge.GetLyricsState(restartState) || restartState.estimated_position_ms > 500)
+            {
+                std::cout << "  FAIL restart#" << rIdx << " posMs=" << restartState.estimated_position_ms << "\n";
+                std::abort();
+            }
         }
     }
 
