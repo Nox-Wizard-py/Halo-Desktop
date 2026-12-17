@@ -1130,3 +1130,298 @@ fn live_provider_whole_word_hardware_capture() {
         }
     }
 }
+
+#[test]
+fn constellation_fidelity_capture() {
+    use halo_lyrics::coordinator::TrackHeaderInfo;
+    use halo_lyrics::model::VocalAgent;
+    use halo_lyrics::style_constellation::gpu::ConstellationRenderer;
+    use windows::Win32::Graphics::Direct2D::Common::{
+        D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+
+    std::fs::create_dir_all("../../../build/mirror/constellation").unwrap();
+    // SAFETY: D3D11/D2D1 resources stay strictly on this thread; mapped CPU bitmaps are unmapped before reuse.
+    unsafe {
+        let (mut dev, mut c) = (None, None);
+        if D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            Default::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut dev),
+            None,
+            Some(&mut c),
+        )
+        .is_err()
+        {
+            return;
+        }
+        let (device, ctx) = (dev.unwrap(), c.unwrap());
+        let factory: ID2D1Factory1 =
+            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).unwrap();
+        let dc = factory
+            .CreateDevice(&device.cast::<IDXGIDevice>().unwrap())
+            .unwrap()
+            .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+            .unwrap();
+        let viewport_dip = (1280.0, 800.0);
+        let dpi = 144.0;
+        let mut typ = TypographyEngine::create().unwrap();
+        let mut atlas = TextureSpriteAtlas::default();
+        let mut cache = SettledCardCache::default();
+        let mut glow = WordGlowCache::default();
+        let mut glass = SharedGlassMaterial::default();
+        let mut art = ArtworkTextureManager::default();
+        let read_bmp = dc
+            .CreateBitmap(
+                windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
+                    width: 1920,
+                    height: 1200,
+                },
+                None,
+                0,
+                &D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: dpi,
+                    dpiY: dpi,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_CANNOT_DRAW | D2D1_BITMAP_OPTIONS_CPU_READ,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let meta = Arc::new(TrackHeaderInfo {
+            title: "Reflections".into(),
+            artist: "The Neighbourhood".into(),
+            album: "Hard To Imagine The Neighbourhood Ever Changing".into(),
+        });
+        let make_line = |start_ms: u64, end_ms: u64, words: &[(&str, u64, u64)]| -> LyricLine {
+            let text = words
+                .iter()
+                .map(|(w, _, _)| *w)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let tokens = words
+                .iter()
+                .map(|(w, s, e)| LyricToken {
+                    start_ms: *s,
+                    end_ms: Some(*e),
+                    text: format!("{w} "),
+                    is_background: false,
+                    is_syllable: false,
+                })
+                .collect();
+            LyricLine {
+                start_ms,
+                end_ms: Some(end_ms),
+                text,
+                transliteration: None,
+                translation: None,
+                agent: VocalAgent::Main,
+                is_background: false,
+                tokens,
+                tokens_provenance: TimingProvenance::GenuineProvider,
+            }
+        };
+        let doc = Arc::new(LyricsDocument {
+            provider_id: "constellation_test".into(),
+            format: LyricsFormat::EnhancedLrc,
+            sync_quality: SyncQuality::Word,
+            timing_provenance: TimingProvenance::GenuineProvider,
+            match_confidence: 1.0,
+            matched_title: Some("Reflections".into()),
+            matched_artist: Some("The Neighbourhood".into()),
+            matched_duration_ms: Some(244_000),
+            attribution: None,
+            instrumental: false,
+            instrumental_intervals: Vec::new(),
+            lines: vec![
+                make_line(
+                    66_000,
+                    69_500,
+                    &[
+                        ("Where", 66_000, 66_600),
+                        ("have", 66_600, 67_100),
+                        ("you", 67_100, 67_800),
+                        ("been?", 67_800, 69_200),
+                    ],
+                ),
+                make_line(
+                    70_000,
+                    75_000,
+                    &[
+                        ("Do", 70_000, 70_500),
+                        ("you", 70_500, 71_000),
+                        ("know", 71_000, 71_800),
+                        ("if", 71_800, 72_200),
+                        ("you're", 72_200, 72_900),
+                        ("coming", 72_900, 73_700),
+                        ("back?", 73_700, 74_800),
+                    ],
+                ),
+            ],
+        });
+
+        let mut eng = SyncEngine::new();
+        eng.set_document(Some(doc.clone()));
+        let mut r = ConstellationRenderer::default();
+        r.on_track_changed(77, 1, Some(&doc), Some(&meta));
+
+        let mut render_at = |renderer: &mut ConstellationRenderer,
+                             sync_eng: &mut SyncEngine,
+                             t_ms: u64,
+                             playing: bool,
+                             dt: f32,
+                             ticks: usize|
+         -> Vec<u8> {
+            let mut ev = SyncEvalResult {
+                track_generation: 77,
+                doc_revision: 1,
+                is_advancing: playing,
+                effective_position_ms: t_ms,
+                playback_rate: 1.0,
+                track_meta: Some(meta.clone()),
+                doc: Some(doc.clone()),
+                frame: Some(sync_eng.query(t_ms)),
+                ..Default::default()
+            };
+            ev.audio_beat.energy = 0.65;
+            ev.audio_beat.beat_pulse = 0.55;
+            ev.audio_beat.bloom = 0.50;
+            for _ in 0..ticks {
+                renderer.tick(dt, &ev);
+            }
+            let mut pc = PrepareContext {
+                d3d_device: &device,
+                d3d_context: &ctx,
+                d2d_factory: &factory,
+                d2d_dc: &dc,
+                viewport_dip,
+                dpi,
+                services: RenderServices {
+                    device_generation: 1,
+                    typography: &mut typ,
+                    atlas: &mut atlas,
+                    settled_cards: &mut cache,
+                    word_glow: &mut glow,
+                    glass: &mut glass,
+                    artwork: &mut art,
+                },
+            };
+            let _ = renderer.prepare_gpu(&mut pc, &ev);
+            let bmp = bake_d2d_target_bitmap(&dc, 1920, 1200, dpi, |dc_rt| {
+                renderer.render(
+                    &mut RenderFrameContext {
+                        d2d_factory: &factory,
+                        d2d_dc: dc_rt,
+                        d2d_rt: dc_rt,
+                        viewport_dip,
+                        dpi,
+                        services: pc.services,
+                    },
+                    &ev,
+                )
+            })
+            .unwrap();
+            read_bmp.CopyFromBitmap(None, &bmp, None).unwrap();
+            let data = read_bmp.Map(D2D1_MAP_OPTIONS_READ).unwrap();
+            let mut buf = Vec::with_capacity(1920 * 1200 * 4);
+            for y in 0..1200 {
+                buf.extend_from_slice(std::slice::from_raw_parts(
+                    data.bits.add(y * data.pitch as usize),
+                    1920 * 4,
+                ));
+            }
+            read_bmp.Unmap().unwrap();
+            buf
+        };
+
+        // 1. Word-by-word monotonic reveal & zero premature future word reveal:
+        let mut bright_counts = Vec::new();
+        for (idx, t_ms) in [
+            66_200, 66_800, 67_300, 68_100, 70_250, 71_300, 73_200, 74_100,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let buf = render_at(&mut r, &mut eng, t_ms, true, 1.0 / 60.0, 20);
+            let bright = buf
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[0] > 120 || px[1] > 120 || px[2] > 120)
+                .count();
+            bright_counts.push(bright);
+            std::fs::write(
+                format!("../../../build/mirror/constellation/step_{idx:02}.bgra"),
+                &buf,
+            )
+            .unwrap();
+        }
+        for w in bright_counts[..4].windows(2) {
+            assert!(
+                w[1] > w[0],
+                "Constellation must grow node/word pixels monotonically on line 0: {bright_counts:?}"
+            );
+        }
+
+        // 2. Dark backdrop enabled is pure opaque #000000 (alpha == 255) over desktop, while transparent mode clears to alpha == 0.
+        let last_buf = std::fs::read("../../../build/mirror/constellation/step_07.bgra").unwrap();
+        let mut corner_alphas: Vec<u8> = (0..1920).map(|x| last_buf[x * 4 + 3]).collect();
+        corner_alphas.sort_unstable();
+        let median_alpha = corner_alphas[corner_alphas.len() / 2];
+        assert_eq!(
+            median_alpha, 255,
+            "expected opaque #000000 dark backdrop alpha 255, got {median_alpha}"
+        );
+        assert!(r.requires_opaque_fullscreen());
+        r.set_backdrop_enabled(false);
+        assert!(!r.requires_opaque_fullscreen());
+        let transp_buf = render_at(&mut r, &mut eng, 74_100, false, 1.0 / 60.0, 2);
+        let mut transp_alphas: Vec<u8> = (0..1920).map(|x| transp_buf[x * 4 + 3]).collect();
+        transp_alphas.sort_unstable();
+        assert_eq!(transp_alphas[transp_alphas.len() / 2], 0);
+        r.set_backdrop_enabled(true);
+        assert!(r.requires_opaque_fullscreen());
+
+        // 3. Pause freezes drift & constellation layout once spring-settled
+        let pause_settle = render_at(&mut r, &mut eng, 74_100, false, 1.0 / 60.0, 120);
+        let pause_a = render_at(&mut r, &mut eng, 74_100, false, 1.0 / 60.0, 2);
+        let pause_b = render_at(&mut r, &mut eng, 74_100, false, 1.0 / 60.0, 30);
+        assert!(!pause_settle.is_empty());
+        assert_eq!(pause_a, pause_b, "Paused Constellation must freeze motion!");
+
+        // 4. Backward seek hides future nodes immediately
+        let ev_seek = SyncEvalResult {
+            track_generation: 77,
+            doc_revision: 1,
+            is_advancing: true,
+            effective_position_ms: 66_200,
+            playback_rate: 1.0,
+            track_meta: Some(meta.clone()),
+            doc: Some(doc.clone()),
+            frame: Some(eng.query(66_200)),
+            ..Default::default()
+        };
+        r.on_seek_or_offset(&ev_seek);
+        let seek_buf = render_at(&mut r, &mut eng, 66_200, true, 1.0 / 60.0, 20);
+        let seek_bright = seek_buf
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] > 120 || px[1] > 120 || px[2] > 120)
+            .count();
+        assert!(
+            seek_bright < bright_counts[7],
+            "Backward seek must prune later words: seek={seek_bright} vs line1={}",
+            bright_counts[7]
+        );
+    }
+}
