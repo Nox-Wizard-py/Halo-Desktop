@@ -32,6 +32,7 @@ pub struct TrackHeaderInfo {
 pub struct SyncEvalResult {
     pub track_generation: u64,
     pub doc_revision: u64,
+    pub seek_epoch: u64,
     pub effective_offset_ms: i64,
     pub source_state: OverlaySourceState,
     pub is_advancing: bool,
@@ -48,6 +49,7 @@ impl Default for SyncEvalResult {
         Self {
             track_generation: 0,
             doc_revision: 0,
+            seek_epoch: 0,
             effective_offset_ms: 0,
             source_state: OverlaySourceState::Idle,
             is_advancing: false,
@@ -164,6 +166,7 @@ mod win_coord {
     use crate::overlay::OverlayContent;
     use crate::overlay::d2d_classic::ClassicFallbackWindow;
     use crate::style_code::gpu::CodeRenderer;
+    use crate::style_constellation::gpu::ConstellationRenderer;
     use crate::style_design::gpu::NativeDesignRenderer;
     use crate::style_notifs::gpu::NativeNotifsRenderer;
     use crate::style_renderer::MirageStyleSelection;
@@ -1037,6 +1040,7 @@ mod win_coord {
         renderer: Option<Box<dyn StyleRenderer>>,
         last_track_gen: u64,
         last_doc_rev: u64,
+        last_seek_epoch: u64,
         last_offset_ms: i64,
         last_pos_ms: u64,
         last_primary_idx: Option<usize>,
@@ -1049,6 +1053,7 @@ mod win_coord {
                 renderer: None,
                 last_track_gen: 0,
                 last_doc_rev: 0,
+                last_seek_epoch: 0,
                 last_offset_ms: 0,
                 last_pos_ms: 0,
                 last_primary_idx: None,
@@ -1070,6 +1075,9 @@ mod win_coord {
                 MirageStyleSelection::ClassicEnhanced => {
                     Some(Box::new(ClassicEnhancedRenderer::default()))
                 }
+                MirageStyleSelection::Constellation => {
+                    Some(Box::new(ConstellationRenderer::default()))
+                }
                 MirageStyleSelection::Code => Some(Box::new(CodeRenderer::default())),
                 MirageStyleSelection::NativeNotifs => {
                     Some(Box::new(NativeNotifsRenderer::default()))
@@ -1089,6 +1097,7 @@ mod win_coord {
             }
             self.last_track_gen = eval.track_generation;
             self.last_doc_rev = eval.doc_revision;
+            self.last_seek_epoch = eval.seek_epoch;
             self.last_offset_ms = eval.effective_offset_ms;
             self.last_pos_ms = eval.effective_position_ms;
             true
@@ -1419,6 +1428,7 @@ mod win_coord {
                         LyricsRenderStyle::Classic if current.classic_enhanced => {
                             MirageStyleSelection::ClassicEnhanced
                         }
+                        LyricsRenderStyle::Constellation => MirageStyleSelection::Constellation,
                         LyricsRenderStyle::Code => MirageStyleSelection::Code,
                         LyricsRenderStyle::NativeDesign => MirageStyleSelection::NativeDesign,
                         LyricsRenderStyle::NativeNotifs => MirageStyleSelection::NativeNotifs,
@@ -1439,8 +1449,13 @@ mod win_coord {
                 missed_60hz = 0;
                 missed_120hz = 0;
             }
+            let seek_or_offset_dirty = eval.seek_epoch != mirage_host.last_seek_epoch
+                || eval.effective_offset_ms != mirage_host.last_offset_ms
+                || (mirage_host.last_pos_ms > 0
+                    && (eval.effective_position_ms.saturating_add(50) < mirage_host.last_pos_ms
+                        || eval.effective_position_ms.abs_diff(mirage_host.last_pos_ms) > 600));
             let mirage_state_dirty = desired_mirage.uses_mirage_pipeline()
-                && (eval.effective_offset_ms != mirage_host.last_offset_ms
+                && (seek_or_offset_dirty
                     || (!eval.is_advancing
                         && eval.effective_position_ms != mirage_host.last_pos_ms));
             if desired_mirage.uses_mirage_pipeline() {
@@ -1458,13 +1473,10 @@ mod win_coord {
                     mirage_host.last_track_gen = eval.track_generation;
                     mirage_host.last_doc_rev = eval.doc_revision;
                     mark_cold_next = true;
-                } else if (eval.effective_offset_ms != mirage_host.last_offset_ms
-                    || (mirage_host.last_pos_ms > 0
-                        && eval.effective_position_ms.abs_diff(mirage_host.last_pos_ms) > 600))
-                    && let Some(r) = &mut mirage_host.renderer
-                {
+                } else if seek_or_offset_dirty && let Some(r) = &mut mirage_host.renderer {
                     r.on_seek_or_offset(&eval);
                 }
+                mirage_host.last_seek_epoch = eval.seek_epoch;
                 mirage_host.last_offset_ms = eval.effective_offset_ms;
                 mirage_host.last_pos_ms = eval.effective_position_ms;
             }
@@ -2334,6 +2346,7 @@ mod tests {
         ) {
             let modes = [
                 MirageStyleSelection::ClassicEnhanced,
+                MirageStyleSelection::Constellation,
                 MirageStyleSelection::Code,
                 MirageStyleSelection::NativeNotifs,
                 MirageStyleSelection::NativeDesign,
