@@ -45,9 +45,9 @@ use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerforma
 use windows::Win32::System::Threading::{GetCurrentThreadId, WaitForSingleObjectEx};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE,
-    GetWindowDisplayAffinity, GetWindowLongW, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW,
-    IsWindowVisible, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_DISPLAYCHANGE,
+    GetWindowDisplayAffinity, GetWindowLongW, HTTRANSPARENT, IDC_ARROW, IsWindowVisible,
+    LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOZORDER, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_DISPLAYCHANGE,
     WM_DPICHANGED, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_SETTINGCHANGE, WNDCLASSEXW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
@@ -733,14 +733,15 @@ impl GpuPresentationContext {
             if !self.is_visible() {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             }
+            // Keep existing WS_EX_TOPMOST band without re-promoting over Edge Lighting / Media Card every frame.
             let _ = SetWindowPos(
                 self.hwnd,
-                Some(HWND_TOPMOST),
+                None,
                 geom.dst_x_px,
                 geom.dst_y_px,
                 geom.width_px,
                 geom.height_px,
-                SWP_NOACTIVATE,
+                SWP_NOACTIVATE | SWP_NOZORDER,
             );
 
             let present_t0 = qpc_now();
@@ -949,14 +950,15 @@ impl GpuPresentationContext {
             if !self.is_visible() {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             }
+            // Keep existing WS_EX_TOPMOST band without re-promoting over Edge Lighting / Media Card every frame.
             let _ = SetWindowPos(
                 self.hwnd,
-                Some(HWND_TOPMOST),
+                None,
                 rect_px.0,
                 rect_px.1,
                 target_w,
                 target_h,
-                SWP_NOACTIVATE,
+                SWP_NOACTIVATE | SWP_NOZORDER,
             );
 
             let present_t0 = qpc_now();
