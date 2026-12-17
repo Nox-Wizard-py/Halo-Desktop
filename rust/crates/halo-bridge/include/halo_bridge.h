@@ -90,8 +90,8 @@ typedef enum HaloClockConfidence {
     HALO_CLOCK_AUTHORITATIVE = 3
 } HaloClockConfidence;
 
-// Lyrics Rendering Style identifiers (Stage 0 reserves 0..=6; 0=Classic, 4=Code, 5=NativeDesign, 6=NativeNotifs enabled).
-// Submitting unimplemented IDs 1..=3 or unknown values returns HALO_BRIDGE_ERR_INVALID_ARGUMENT.
+// Lyrics Rendering Style identifiers (Stage 0 reserves 0..=6; 0=Classic, 1=Constellation, 4=Code, 5=NativeDesign, 6=NativeNotifs enabled).
+// Submitting unimplemented IDs 2..=3 or unknown values returns HALO_BRIDGE_ERR_INVALID_ARGUMENT.
 typedef enum HaloLyricsStyleKind {
     HALO_LYRICS_STYLE_CLASSIC = 0,
     HALO_LYRICS_STYLE_CONSTELLATION = 1,
