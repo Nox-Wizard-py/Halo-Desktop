@@ -14,6 +14,61 @@
 namespace lumn::platform
 {
 
+enum class EscDismissTarget
+{
+    None = 0,
+    AOD,
+    Studio,
+    MediaCard,
+    Lyrics,
+    EdgeLighting
+};
+
+// Priority: AOD/Studio UI outside effects, then Media Card -> Lyrics Overlay -> Edge Lighting.
+inline EscDismissTarget ResolveEscDismissTarget(
+    bool aodActive,
+    bool studioVisible,
+    bool mediaCardVisible,
+    bool lyricsVisible,
+    bool edgeLightingVisible) noexcept
+{
+    if (aodActive) return EscDismissTarget::AOD;
+    if (studioVisible) return EscDismissTarget::Studio;
+    if (mediaCardVisible) return EscDismissTarget::MediaCard;
+    if (lyricsVisible) return EscDismissTarget::Lyrics;
+    if (edgeLightingVisible) return EscDismissTarget::EdgeLighting;
+    return EscDismissTarget::None;
+}
+
+// Returns true when another visible WS_EX_TOPMOST window in this process sits above `hwnd`.
+inline bool HasOwnTopmostWindowAbove(HWND hwnd, HWND allowedAbove = nullptr) noexcept
+{
+    if (!hwnd || !IsWindowVisible(hwnd)) return false;
+    const DWORD selfPid = GetCurrentProcessId();
+    for (HWND prev = GetWindow(hwnd, GW_HWNDPREV); prev; prev = GetWindow(prev, GW_HWNDPREV))
+    {
+        if (prev == allowedAbove || !IsWindowVisible(prev)) continue;
+        if ((GetWindowLongW(prev, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) continue;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(prev, &pid);
+        if (pid == selfPid) return true;
+    }
+    return false;
+}
+
+// Keep Halo topmost stack ordered bottom-to-top: Fullscreen Lyrics/AOD < Media Card < Edge Lighting.
+inline void MaintainOverlayTopmostOrder(HWND mediaCardHwnd, HWND plasmaHwnd) noexcept
+{
+    if (HasOwnTopmostWindowAbove(mediaCardHwnd, plasmaHwnd))
+    {
+        SetWindowPos(mediaCardHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    if (HasOwnTopmostWindowAbove(plasmaHwnd))
+    {
+        SetWindowPos(plasmaHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
 class Window
 {
 public:
@@ -37,6 +92,10 @@ public:
     void ToggleVisibility();
     bool IsVisible() const noexcept;
 
+    void SetEscapeHotkeyManagedByApp(bool managed) noexcept { m_escHotkeyManagedByApp = managed; }
+    void SetEscapeHotkeyActive(bool active) noexcept;
+    bool IsEscapeHotkeyRegistered() const noexcept { return m_escHotkeyRegistered; }
+
     HWND GetHandle() const noexcept { return m_hwnd; }
     uint32_t GetWidth() const noexcept { return m_width; }
     uint32_t GetHeight() const noexcept { return m_height; }
@@ -54,6 +113,8 @@ private:
     uint32_t m_width = 0;
     uint32_t m_height = 0;
     bool m_running = false;
+    bool m_escHotkeyManagedByApp = false;
+    bool m_escHotkeyRegistered = false;
     ResizeCallback m_onResize;
     EscapeCallback m_onEscape;
 

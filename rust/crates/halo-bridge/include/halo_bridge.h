@@ -10,7 +10,7 @@ extern "C" {
 // Explicit ABI semantic version (Major.Minor).
 // Breaking layout/signature changes bump MAJOR; backwards-compatible additions bump MINOR.
 #define HALO_BRIDGE_ABI_VERSION_MAJOR 1u
-#define HALO_BRIDGE_ABI_VERSION_MINOR 5u
+#define HALO_BRIDGE_ABI_VERSION_MINOR 7u
 #define HALO_BRIDGE_ABI_VERSION ((HALO_BRIDGE_ABI_VERSION_MAJOR << 16) | HALO_BRIDGE_ABI_VERSION_MINOR)
 
 // Status codes returned across the C ABI (explicit int32_t representation).
@@ -90,8 +90,8 @@ typedef enum HaloClockConfidence {
     HALO_CLOCK_AUTHORITATIVE = 3
 } HaloClockConfidence;
 
-// Lyrics Rendering Style identifiers (Stage 0 reserves 0..=6; only Classic is currently enabled).
-// Submitting unimplemented IDs 1..=6 or unknown values returns HALO_BRIDGE_ERR_INVALID_ARGUMENT.
+// Lyrics Rendering Style identifiers (Stage 0 reserves 0..=6; 0=Classic, 4=Code, 5=NativeDesign, 6=NativeNotifs enabled).
+// Submitting unimplemented IDs 1..=3 or unknown values returns HALO_BRIDGE_ERR_INVALID_ARGUMENT.
 typedef enum HaloLyricsStyleKind {
     HALO_LYRICS_STYLE_CLASSIC = 0,
     HALO_LYRICS_STYLE_CONSTELLATION = 1,
@@ -326,6 +326,23 @@ typedef struct HaloSpectrumDiagnostics {
     uint64_t artwork_cache_bytes;
 } HaloSpectrumDiagnostics;
 
+// Stage 3 (Mirage) profiling & style diagnostics (96 bytes, 8-byte aligned).
+typedef struct HaloMirageDiagnostics {
+    uint32_t struct_size;
+    int32_t active_mirage_mode;
+    uint64_t mirage_frame_count;
+    uint64_t cold_cpu_render_us;
+    uint64_t warm_cpu_render_us;
+    uint64_t warm_cpu_p95_us;
+    uint64_t frame_interval_median_us;
+    uint64_t frame_interval_p95_us;
+    uint64_t frame_interval_p99_us;
+    uint64_t missed_60hz_frames;
+    uint64_t missed_120hz_frames;
+    uint64_t atlas_upload_count;
+    uint64_t last_reconstruction_us;
+} HaloMirageDiagnostics;
+
 // Query compiled Rust ABI version ((MAJOR << 16) | MINOR). Thread-safe, lock-free.
 uint32_t halo_bridge_abi_version(void);
 
@@ -388,6 +405,9 @@ int32_t halo_bridge_set_lyrics_enabled(uint8_t enabled);
 // Select the active Rust lyrics rendering style (HALO_LYRICS_STYLE_*).
 int32_t halo_bridge_set_lyrics_style(int32_t style_kind);
 
+// Enable (`1`) or disable (`0`) Classic Enhanced progressive word glow when `HALO_LYRICS_STYLE_CLASSIC` is selected.
+int32_t halo_bridge_set_classic_enhanced(uint8_t enabled);
+
 // Update and render the native Rust lyrics overlay when enabled and synchronized state changed.
 int32_t halo_bridge_update_lyrics_overlay(uint64_t now_monotonic_ns);
 
@@ -414,6 +434,13 @@ int32_t halo_bridge_get_spectrum_diagnostics(HaloSpectrumDiagnostics* out_diag);
 
 // Diagnostic test-surface toggle exercising Stage 2 shared GPU services without exposing a public style.
 int32_t halo_bridge_set_spectrum_diagnostic_surface(uint8_t enabled);
+
+// Internal diagnostic override for Stage 3 Mirage styles (`style_id = -1` clears override;
+// accepts `0` with `classic_enhanced`, `4` Code, `5` Native Design, `6` Native Notifs).
+int32_t halo_bridge_set_mirage_diagnostic_mode(int32_t style_id, uint8_t classic_enhanced);
+
+// Retrieve Stage 3 Mirage profiling and frame-pacing diagnostics.
+int32_t halo_bridge_get_mirage_diagnostics(HaloMirageDiagnostics* out_diag);
 
 #ifdef __cplusplus
 }

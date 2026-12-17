@@ -288,6 +288,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     if (rustBridgeInitialized)
     {
         rustBridge.SetLyricsStyle(static_cast<int32_t>(lightingConfig.lyricsStyle));
+        rustBridge.SetClassicEnhanced(lightingConfig.lyricsClassicEnhanced);
         rustBridge.SetLyricsOffsetMs(lightingConfig.lyricsOffsetMs);
         rustBridge.SetLyricsEnabled(lyricsSessionAllowed && lightingConfig.lyricsEnabled);
     }
@@ -469,42 +470,58 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
             rustBridge.UpdateLyricsOverlay();
         }
     });
-    lightingStudio.SetOnLyricsStyleChanged([&rustBridge, rustBridgeInitialized](lumn::settings::LyricsStyle style) {
+    lightingStudio.SetOnLyricsStyleChanged([&rustBridge, rustBridgeInitialized](lumn::settings::LyricsStyle style, bool classicEnhanced) {
         if (rustBridgeInitialized)
         {
             rustBridge.SetLyricsStyle(static_cast<int32_t>(style));
+            rustBridge.SetClassicEnhanced(classicEnhanced);
             rustBridge.UpdateLyricsOverlay();
         }
     });
 
+    auto syncEscapeHotkey = [&]() {
+        const bool lyricsVisible = rustBridgeInitialized && lightingConfig.lyricsEnabled && lyricsSessionAllowed;
+        const bool anyVisible = aodWindow.IsActive()
+            || lightingStudio.IsVisible()
+            || mediaCard.IsVisible()
+            || lyricsVisible
+            || window.IsVisible();
+        window.SetEscapeHotkeyActive(anyVisible);
+    };
+
     // Unified ESC Key Dismissal Routing:
-    // ESC dismisses the currently active visible interface in priority order.
-    // ESC NEVER terminates the Halo Desktop application process; tray icon remains alive.
+    // Fixed priority: AOD -> Studio -> 1. Media Card -> 2. Lyrics Overlay -> 3. Edge Lighting.
+    // One physical press dismisses at most one visible effect; Halo stays running in tray.
+    window.SetEscapeHotkeyManagedByApp(true);
+    syncEscapeHotkey();
     window.SetOnEscape([&]() -> bool {
-        // Priority 1: If AOD is active, dismiss AOD
-        if (aodWindow.IsActive())
+        const bool lyricsVisible = rustBridgeInitialized && lightingConfig.lyricsEnabled && lyricsSessionAllowed;
+        switch (lumn::platform::ResolveEscDismissTarget(
+            aodWindow.IsActive(),
+            lightingStudio.IsVisible(),
+            mediaCard.IsVisible(),
+            lyricsVisible,
+            window.IsVisible()))
         {
+        case lumn::platform::EscDismissTarget::AOD:
             updateAODMode(lumn::settings::AODMode::None);
-            return true;
-        }
-        // Priority 2: If Lighting Studio is open, close it
-        if (lightingStudio.IsVisible())
-        {
+            break;
+        case lumn::platform::EscDismissTarget::Studio:
             lightingStudio.Hide();
-            return true;
-        }
-        // Priority 3: If Media Card is visible, hide it
-        if (mediaCard.IsVisible())
-        {
+            break;
+        case lumn::platform::EscDismissTarget::MediaCard:
             mediaCard.Hide();
-            return true;
-        }
-        // Priority 4: If Plasma Overlay is visible, hide it
-        if (window.IsVisible())
-        {
+            break;
+        case lumn::platform::EscDismissTarget::Lyrics:
+            setLyricsEnabled(false);
+            break;
+        case lumn::platform::EscDismissTarget::EdgeLighting:
             setEdgeLighting(false);
-            return true;
+            break;
+        case lumn::platform::EscDismissTarget::None:
+            break;
         }
+        syncEscapeHotkey();
         return true; // Interface dismissed; application remains running in tray
     });
 
@@ -515,11 +532,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     mediaCard.SetPlasmaVisibleChecker([&window]() {
         return window.IsVisible();
     });
-    mediaCard.SetOnToggleLyrics([&lightingConfig, setLyricsEnabled]() {
-        setLyricsEnabled(!lightingConfig.lyricsEnabled);
+    mediaCard.SetOnToggleLyrics([&lightingConfig, &lyricsSessionAllowed, setLyricsEnabled]() {
+        const bool currentlyVisible = lightingConfig.lyricsEnabled && lyricsSessionAllowed;
+        setLyricsEnabled(!currentlyVisible);
     });
-    mediaCard.SetLyricsVisibleChecker([&lightingConfig]() {
-        return lightingConfig.lyricsEnabled;
+    mediaCard.SetLyricsVisibleChecker([&lightingConfig, &lyricsSessionAllowed]() {
+        return lightingConfig.lyricsEnabled && lyricsSessionAllowed;
     });
 
     // Single-instance manual activation: reveal Media Card and Plasma Rim (when enabled)
@@ -596,6 +614,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         const bool lyricsActive = rustBridgeInitialized && lightingConfig.lyricsEnabled && lyricsSessionAllowed;
         const bool studioOpen = lightingStudio.IsVisible();
         const bool hasVisibleUI = window.IsVisible() || mediaCard.IsVisible() || studioOpen || aodWindow.IsActive() || lyricsActive;
+        window.SetEscapeHotkeyActive(hasVisibleUI);
         if (!hasVisibleUI)
         {
             MsgWaitForMultipleObjectsEx(0, nullptr, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
@@ -714,6 +733,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
                 MsgWaitForMultipleObjectsEx(0, nullptr, 16, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             }
         }
+
+        // Keep Edge Lighting above Media Card and fullscreen/compact Lyrics or AOD without steady-state SetWindowPos churn
+        lumn::platform::MaintainOverlayTopmostOrder(mediaCard.GetHandle(), window.GetHandle());
 
         // Phase 2B headless diagnostic trace (logs transitions or `--lyrics-diag` active lines).
         if (rustBridgeInitialized)

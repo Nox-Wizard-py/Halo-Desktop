@@ -92,6 +92,7 @@ public:
     bool SetOfflineMode(bool offline) noexcept;
     bool SetLyricsEnabled(bool enabled) noexcept;
     bool SetLyricsStyle(int32_t styleKind) noexcept;
+    bool SetClassicEnhanced(bool enabled) noexcept;
     bool UpdateLyricsOverlay(uint64_t nowMonotonicNs = 0) noexcept;
     bool IsLyricsOverlayVisible() const noexcept;
     bool SubmitAudioBeat(const audio::AudioRenderState& audioState) noexcept;
@@ -110,6 +111,8 @@ public:
                                         size_t pixelsLen) noexcept;
     bool GetSpectrumDiagnostics(HaloSpectrumDiagnostics& outDiag) const noexcept;
     bool SetSpectrumDiagnosticSurface(bool enabled) noexcept;
+    bool SetMirageDiagnosticMode(int32_t styleId, bool classicEnhanced = false) noexcept;
+    bool GetMirageDiagnostics(HaloMirageDiagnostics& outDiag) const noexcept;
     HaloBridgeStatus SubmitSyntheticLyrics(uint64_t trackGeneration,
                                            HaloLyricsFormatKind formatKind,
                                            const std::string& providerId,

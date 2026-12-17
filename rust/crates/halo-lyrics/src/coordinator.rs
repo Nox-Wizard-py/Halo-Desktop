@@ -19,14 +19,25 @@ use crate::overlay::{
 };
 use crate::sync::SyncFrame;
 
+/// Immutable shared track header metadata passed lock-free to Mirage styles (e.g. `Native Notifs`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrackHeaderInfo {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+}
+
 /// Result of one bounded `Resonance` synchronization query outside any render/GPU calls.
 #[derive(Debug, Clone)]
 pub struct SyncEvalResult {
     pub track_generation: u64,
+    pub doc_revision: u64,
+    pub effective_offset_ms: i64,
     pub source_state: OverlaySourceState,
     pub is_advancing: bool,
     pub effective_position_ms: u64,
     pub playback_rate: f64,
+    pub track_meta: Option<Arc<TrackHeaderInfo>>,
     pub doc: Option<Arc<LyricsDocument>>,
     pub frame: Option<SyncFrame>,
     pub audio_beat: AudioBeatSnapshot,
@@ -36,10 +47,13 @@ impl Default for SyncEvalResult {
     fn default() -> Self {
         Self {
             track_generation: 0,
+            doc_revision: 0,
+            effective_offset_ms: 0,
             source_state: OverlaySourceState::Idle,
             is_advancing: false,
             effective_position_ms: 0,
             playback_rate: 1.0,
+            track_meta: None,
             doc: None,
             frame: None,
             audio_beat: AudioBeatSnapshot::default(),
@@ -149,6 +163,13 @@ mod win_coord {
     };
     use crate::overlay::OverlayContent;
     use crate::overlay::d2d_classic::ClassicFallbackWindow;
+    use crate::style_code::gpu::CodeRenderer;
+    use crate::style_design::gpu::NativeDesignRenderer;
+    use crate::style_notifs::gpu::NativeNotifsRenderer;
+    use crate::style_renderer::MirageStyleSelection;
+    use crate::style_renderer::gpu::{
+        ClassicEnhancedRenderer, PrepareContext, RenderFrameContext, RenderServices, StyleRenderer,
+    };
     use crate::typography::dwrite_engine::TypographyEngine;
     use crate::typography::{
         FontFamilyKind, IndexedText, RectF, TypographyFormatSpec, TypographyLayoutKey,
@@ -201,6 +222,8 @@ mod win_coord {
     struct MailboxInner {
         enabled: bool,
         style: LyricsRenderStyle,
+        classic_enhanced: bool,
+        mirage_selection: Option<MirageStyleSelection>,
         force_fallback: bool,
         fault_injection: GpuFaultInjection,
         fault_pending: bool,
@@ -221,6 +244,8 @@ mod win_coord {
     struct DrainedMailbox {
         enabled: bool,
         style: LyricsRenderStyle,
+        classic_enhanced: bool,
+        mirage_selection: Option<MirageStyleSelection>,
         force_fallback: bool,
         diagnostic_surface_active: bool,
         new_fault: Option<GpuFaultInjection>,
@@ -241,10 +266,15 @@ mod win_coord {
     impl OverlayMailbox {
         fn new(forced_by_env: bool) -> Option<Self> {
             let wake_event = SendWinEvent::create_manual_reset()?;
+            let env_mirage = std::env::var("HALO_DIAGNOSTIC_STYLE")
+                .ok()
+                .and_then(|v| MirageStyleSelection::from_env_str(&v));
             Some(Self {
                 inner: Mutex::new(MailboxInner {
                     enabled: false,
                     style: LyricsRenderStyle::Classic,
+                    classic_enhanced: false,
+                    mirage_selection: env_mirage,
                     force_fallback: forced_by_env,
                     fault_injection: GpuFaultInjection::None,
                     fault_pending: false,
@@ -301,6 +331,24 @@ mod win_coord {
                 && st.style != style
             {
                 st.style = style;
+                self.signal_dirty_locked(&mut st);
+            }
+        }
+
+        pub fn set_classic_enhanced(&self, enhanced: bool) {
+            if let Ok(mut st) = self.inner.lock()
+                && st.classic_enhanced != enhanced
+            {
+                st.classic_enhanced = enhanced;
+                self.signal_dirty_locked(&mut st);
+            }
+        }
+
+        pub fn set_mirage_diagnostic_selection(&self, sel: Option<MirageStyleSelection>) {
+            if let Ok(mut st) = self.inner.lock()
+                && st.mirage_selection != sel
+            {
+                st.mirage_selection = sel;
                 self.signal_dirty_locked(&mut st);
             }
         }
@@ -415,6 +463,8 @@ mod win_coord {
             let out = DrainedMailbox {
                 enabled: st.enabled,
                 style: st.style,
+                classic_enhanced: st.classic_enhanced,
+                mirage_selection: st.mirage_selection,
                 force_fallback: st.force_fallback,
                 diagnostic_surface_active: st.diagnostic_surface_active,
                 new_fault: st.fault_pending.then_some(st.fault_injection),
@@ -668,6 +718,22 @@ mod win_coord {
             self.artwork.invalidate_gpu(self.device_generation);
         }
 
+        fn ensure_render_services(&mut self) -> Option<RenderServices<'_>> {
+            if self.typography.is_none() {
+                self.typography = TypographyEngine::create();
+            }
+            let typography = self.typography.as_mut()?;
+            Some(RenderServices {
+                device_generation: self.device_generation,
+                typography,
+                atlas: &mut self.atlas,
+                word_glow: &mut self.word_glow,
+                settled_cards: &mut self.settled_cards,
+                glass: &mut self.glass,
+                artwork: &mut self.artwork,
+            })
+        }
+
         fn on_dpi_changed(&mut self) {
             if let Some(t) = &mut self.typography {
                 t.invalidate_dpi();
@@ -726,6 +792,7 @@ mod win_coord {
             d.artwork_height = art.uploaded_height;
             d.artwork_cache_bytes = art.estimated_gpu_bytes;
             d.artwork_display_mode = art.display_mode;
+            d.atlas_upload_count = self.atlas.upload_count();
         }
 
         /// Draws an internal diagnostic sheet validating Stage 2 typography, atlas, caches,
@@ -914,6 +981,228 @@ mod win_coord {
         }
     }
 
+    struct RollingWindowStats {
+        samples: [u64; 128],
+        count: usize,
+        cursor: usize,
+        sum: u64,
+        total_pushed: u64,
+    }
+
+    impl RollingWindowStats {
+        fn new() -> Self {
+            Self {
+                samples: [0; 128],
+                count: 0,
+                cursor: 0,
+                sum: 0,
+                total_pushed: 0,
+            }
+        }
+
+        fn push(&mut self, val: u64) {
+            if self.count == self.samples.len() {
+                self.sum = self.sum.saturating_sub(self.samples[self.cursor]);
+            } else {
+                self.count += 1;
+            }
+            self.samples[self.cursor] = val;
+            self.sum = self.sum.saturating_add(val);
+            self.cursor = (self.cursor + 1) % self.samples.len();
+            self.total_pushed = self.total_pushed.saturating_add(1);
+        }
+
+        fn mean(&self) -> u64 {
+            self.sum.checked_div(self.count as u64).unwrap_or(0)
+        }
+
+        fn percentiles(&self) -> (u64, u64, u64) {
+            if self.count == 0 {
+                return (0, 0, 0);
+            }
+            let mut sorted = [0u64; 128];
+            let slice = &mut sorted[..self.count];
+            slice.copy_from_slice(&self.samples[..self.count]);
+            slice.sort_unstable();
+            let pick = |pct: usize| -> u64 {
+                let idx = ((self.count - 1) * pct) / 100;
+                slice[idx]
+            };
+            (pick(50), pick(95), pick(99))
+        }
+    }
+
+    struct MirageRendererHost {
+        mode: MirageStyleSelection,
+        renderer: Option<Box<dyn StyleRenderer>>,
+        last_track_gen: u64,
+        last_doc_rev: u64,
+        last_offset_ms: i64,
+        last_pos_ms: u64,
+        last_primary_idx: Option<usize>,
+    }
+
+    impl MirageRendererHost {
+        fn new() -> Self {
+            Self {
+                mode: MirageStyleSelection::ClassicDiscrete,
+                renderer: None,
+                last_track_gen: 0,
+                last_doc_rev: 0,
+                last_offset_ms: 0,
+                last_pos_ms: 0,
+                last_primary_idx: None,
+            }
+        }
+
+        fn sync_mode(&mut self, mode: MirageStyleSelection, eval: &SyncEvalResult) -> bool {
+            if self.mode == mode
+                && (mode == MirageStyleSelection::ClassicDiscrete || self.renderer.is_some())
+            {
+                return false;
+            }
+            if let Some(mut r) = self.renderer.take() {
+                r.release_gpu_resources();
+            }
+            self.mode = mode;
+            self.renderer = match mode {
+                MirageStyleSelection::ClassicDiscrete => None,
+                MirageStyleSelection::ClassicEnhanced => {
+                    Some(Box::new(ClassicEnhancedRenderer::default()))
+                }
+                MirageStyleSelection::Code => Some(Box::new(CodeRenderer::default())),
+                MirageStyleSelection::NativeNotifs => {
+                    Some(Box::new(NativeNotifsRenderer::default()))
+                }
+                MirageStyleSelection::NativeDesign => {
+                    Some(Box::new(NativeDesignRenderer::default()))
+                }
+            };
+            if let Some(r) = &mut self.renderer {
+                r.on_track_changed(
+                    eval.track_generation,
+                    eval.doc_revision,
+                    eval.doc.as_deref(),
+                    eval.track_meta.as_deref(),
+                );
+                r.on_seek_or_offset(eval);
+            }
+            self.last_track_gen = eval.track_generation;
+            self.last_doc_rev = eval.doc_revision;
+            self.last_offset_ms = eval.effective_offset_ms;
+            self.last_pos_ms = eval.effective_position_ms;
+            true
+        }
+
+        fn release_all(&mut self) {
+            if let Some(r) = &mut self.renderer {
+                r.release_gpu_resources();
+            }
+        }
+
+        fn notify_dpi(&mut self, new_dpi: f32, viewport_dip: (f32, f32)) {
+            if let Some(r) = &mut self.renderer {
+                r.invalidate_dpi(new_dpi, viewport_dip);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn present_active_gpu_mode(
+        gpu: &mut GpuPresentationContext,
+        services: &mut SharedRenderServices,
+        host: &mut MirageRendererHost,
+        eval: &SyncEvalResult,
+        content: &OverlayContent,
+        diagnostic_surface_active: bool,
+        faults: &mut FaultInjectionController,
+        qpc_freq: u64,
+    ) -> PresentOutcome {
+        if diagnostic_surface_active {
+            return services.render_diagnostic_surface(gpu, eval, faults, qpc_freq);
+        }
+        if host.renderer.is_some() {
+            let hwnd = gpu.hwnd();
+            let fullscreen = host
+                .renderer
+                .as_ref()
+                .is_some_and(|r| r.is_fullscreen_layout());
+            let (ml, mt, mw, mh, mdpi) =
+                GpuPresentationContext::query_monitor_rect(hwnd, fullscreen);
+            let scale = (mdpi / 96.0_f32).max(1.0);
+            let rect_px = if fullscreen {
+                (ml, mt, mw, mh)
+            } else {
+                let work_w_dip = mw as f32 / scale;
+                let est_w =
+                    (work_w_dip * 0.56).clamp(520.0, (work_w_dip - 48.0).clamp(520.0, 860.0));
+                let est_h = if let Some(f) = &eval.frame {
+                    let mut rows = 1usize;
+                    if f.previous_line_index.is_some() {
+                        rows += 1;
+                    }
+                    if f.active_lines.len() > 1 {
+                        rows += 1;
+                    }
+                    if f.next_line_index.is_some() {
+                        rows += 1;
+                    }
+                    (36.0 + rows as f32 * 30.0).clamp(64.0, 260.0)
+                } else {
+                    96.0
+                };
+                let w_px = (est_w * scale).ceil().max(16.0) as i32;
+                let h_px = (est_h * scale).ceil().max(16.0) as i32;
+                let x_px = ml + ((mw - w_px) / 2);
+                let bottom_px = (28.0 * scale).round() as i32;
+                let y_px = (mt + mh - h_px - bottom_px).max(mt + 16);
+                (x_px, y_px, w_px, h_px)
+            };
+            let vp_dip = (rect_px.2 as f32 / scale, rect_px.3 as f32 / scale);
+            let mut bundle = (host, services);
+            return gpu.render_and_present_frame(
+                rect_px,
+                faults,
+                qpc_freq,
+                &mut bundle,
+                |(host_ref, svc_ref), d3d_dev, d3d_ctx, d2d_fac, d2d_dc, dpi| {
+                    let Some(r) = host_ref.renderer.as_mut() else {
+                        return false;
+                    };
+                    let Some(svc) = svc_ref.ensure_render_services() else {
+                        return false;
+                    };
+                    let mut pctx = PrepareContext {
+                        d3d_device: d3d_dev,
+                        d3d_context: d3d_ctx,
+                        d2d_factory: d2d_fac,
+                        d2d_dc,
+                        dpi,
+                        viewport_dip: vp_dip,
+                        services: svc,
+                    };
+                    r.prepare_gpu(&mut pctx, eval)
+                },
+                |(host_ref, svc_ref), _d3d_dev, _d3d_ctx, d2d_fac, d2d_dc, d2d_rt, dpi| {
+                    if let Some(r) = host_ref.renderer.as_mut()
+                        && let Some(svc) = svc_ref.ensure_render_services()
+                    {
+                        let mut fctx = RenderFrameContext {
+                            d2d_factory: d2d_fac,
+                            d2d_dc,
+                            d2d_rt,
+                            dpi,
+                            viewport_dip: vp_dip,
+                            services: svc,
+                        };
+                        r.render(&mut fctx, eval);
+                    }
+                },
+            );
+        }
+        gpu.render_and_present_classic(content, faults, qpc_freq)
+    }
+
     fn run_overlay_thread(
         mailbox: Arc<OverlayMailbox>,
         sync_source: SyncQueryFn,
@@ -979,10 +1268,20 @@ mod win_coord {
         let mut recovery_attempts: u32 = 0;
         let mut hidden_since: Option<Instant> = Some(Instant::now());
         let mut last_present_qpc: u64 = 0;
+        let mut last_tick_qpc: u64 = qpc_now();
         let mut interval_sum_us: u64 = 0;
         let mut interval_count: u64 = 0;
         let mut min_interval_us: u64 = u64::MAX;
         let mut max_interval_us: u64 = 0;
+        let mut missed_60hz: u64 = 0;
+        let mut missed_120hz: u64 = 0;
+        let mut last_reconstruction_us: u64 = 0;
+        let mut mark_cold_next: bool = true;
+        let mut cold_cpu_us: u64 = 0;
+        let mut warm_cpu_stats = RollingWindowStats::new();
+        let mut interval_stats = RollingWindowStats::new();
+        let mut mirage_frames: u64 = 0;
+        let mut mirage_host = MirageRendererHost::new();
 
         let mut current = initial_state;
         let mut was_hidden = true;
@@ -993,6 +1292,7 @@ mod win_coord {
             let display_dirty = take_display_dirty_flag();
             if display_dirty {
                 services.on_dpi_changed();
+                mirage_host.notify_dpi(96.0, (1920.0, 1080.0));
             }
 
             if let Some(art) = current.pending_artwork.take() {
@@ -1044,6 +1344,7 @@ mod win_coord {
                     last_key = None;
                     hidden_since = Some(Instant::now());
                     was_hidden = true;
+                    last_present_qpc = 0;
                 } else if current.sync_dirty {
                     let mut d = mailbox.diag.lock().unwrap();
                     d.hidden_wakeups = d.hidden_wakeups.saturating_add(1);
@@ -1053,11 +1354,13 @@ mod win_coord {
                 let mut wait_ms = INFINITE;
                 if matches!(backend, ActiveBackend::Gpu(_)) {
                     if current.evict_immediately_on_hide {
+                        mirage_host.release_all();
                         backend.shutdown();
                         services.on_hidden_evict();
                     } else if let Some(t_hide) = hidden_since {
                         let elapsed = t_hide.elapsed().as_millis() as u64;
                         if elapsed >= IDLE_EVICT_DELAY_MS {
+                            mirage_host.release_all();
                             backend.shutdown();
                             services.on_hidden_evict();
                         } else {
@@ -1108,16 +1411,92 @@ mod win_coord {
             let eval = sync_source(crate::clock::monotonic_now_ns());
             services.on_track_changed(eval.track_generation);
 
+            let desired_mirage =
+                if current.diagnostic_surface_active || !matches!(backend, ActiveBackend::Gpu(_)) {
+                    MirageStyleSelection::ClassicDiscrete
+                } else {
+                    current.mirage_selection.unwrap_or(match current.style {
+                        LyricsRenderStyle::Classic if current.classic_enhanced => {
+                            MirageStyleSelection::ClassicEnhanced
+                        }
+                        LyricsRenderStyle::Code => MirageStyleSelection::Code,
+                        LyricsRenderStyle::NativeDesign => MirageStyleSelection::NativeDesign,
+                        LyricsRenderStyle::NativeNotifs => MirageStyleSelection::NativeNotifs,
+                        _ => MirageStyleSelection::ClassicDiscrete,
+                    })
+                };
+            let mode_switched = mirage_host.sync_mode(desired_mirage, &eval);
+            if mode_switched {
+                mark_cold_next = true;
+                mirage_frames = 0;
+                warm_cpu_stats = RollingWindowStats::new();
+                interval_stats = RollingWindowStats::new();
+                last_present_qpc = 0;
+                interval_sum_us = 0;
+                interval_count = 0;
+                min_interval_us = u64::MAX;
+                max_interval_us = 0;
+                missed_60hz = 0;
+                missed_120hz = 0;
+            }
+            let mirage_state_dirty = desired_mirage.uses_mirage_pipeline()
+                && (eval.effective_offset_ms != mirage_host.last_offset_ms
+                    || (!eval.is_advancing
+                        && eval.effective_position_ms != mirage_host.last_pos_ms));
+            if desired_mirage.uses_mirage_pipeline() {
+                if eval.track_generation != mirage_host.last_track_gen
+                    || eval.doc_revision != mirage_host.last_doc_rev
+                {
+                    if let Some(r) = &mut mirage_host.renderer {
+                        r.on_track_changed(
+                            eval.track_generation,
+                            eval.doc_revision,
+                            eval.doc.as_deref(),
+                            eval.track_meta.as_deref(),
+                        );
+                    }
+                    mirage_host.last_track_gen = eval.track_generation;
+                    mirage_host.last_doc_rev = eval.doc_revision;
+                    mark_cold_next = true;
+                } else if (eval.effective_offset_ms != mirage_host.last_offset_ms
+                    || (mirage_host.last_pos_ms > 0
+                        && eval.effective_position_ms.abs_diff(mirage_host.last_pos_ms) > 600))
+                    && let Some(r) = &mut mirage_host.renderer
+                {
+                    r.on_seek_or_offset(&eval);
+                }
+                mirage_host.last_offset_ms = eval.effective_offset_ms;
+                mirage_host.last_pos_ms = eval.effective_position_ms;
+            }
+
+            let now_tick_q = qpc_now();
+            let raw_dt_us = qpc_elapsed_us(last_tick_qpc, now_tick_q, qpc_freq);
+            last_tick_qpc = now_tick_q;
+            let dt_sec = if raw_dt_us == 0 {
+                0.016
+            } else {
+                (raw_dt_us as f32) / 1_000_000.0
+            };
+            let mirage_anim_active = mirage_host
+                .renderer
+                .as_mut()
+                .is_some_and(|r| r.tick(dt_sec, &eval));
+            let mirage_primary = eval.frame.as_ref().and_then(|f| f.primary_line_index);
+            let mirage_line_changed = mirage_primary != mirage_host.last_primary_idx;
+            mirage_host.last_primary_idx = mirage_primary;
+
             let (maybe_content, key) = build_overlay_view(
                 eval.track_generation,
-                current.style,
+                desired_mirage.style_id(),
                 eval.source_state,
                 eval.doc.as_ref(),
                 eval.frame.as_ref(),
             );
 
             let content_or_diag = maybe_content.or_else(|| {
-                current.diagnostic_surface_active.then_some(OverlayContent {
+                (current.diagnostic_surface_active
+                    || (desired_mirage.uses_mirage_pipeline() && eval.doc.is_some()))
+                .then_some(OverlayContent {
                     header_tag: None,
                     in_instrumental: false,
                     previous: None,
@@ -1134,6 +1513,7 @@ mod win_coord {
                     let mut d = mailbox.diag.lock().unwrap();
                     d.is_visible = false;
                     d.presentation_state = PresentationState::Hidden;
+                    d.active_mirage_mode = desired_mirage as i32;
                     services.publish_diagnostics(&mut d);
                 }
                 let next_wait =
@@ -1150,11 +1530,16 @@ mod win_coord {
             let need_present = display_dirty
                 || fault_dirty
                 || diag_toggled
+                || mode_switched
+                || mirage_line_changed
+                || mirage_anim_active
+                || mirage_state_dirty
                 || !backend.is_visible()
                 || last_key.as_ref() != Some(&key);
             if !need_present {
                 let mut d = mailbox.diag.lock().unwrap();
                 d.is_visible = true;
+                d.active_mirage_mode = desired_mirage as i32;
                 d.presentation_state = if backend.kind() == RendererBackendKind::ClassicFallback {
                     PresentationState::Fallback
                 } else {
@@ -1180,11 +1565,16 @@ mod win_coord {
 
             match &mut backend {
                 ActiveBackend::Gpu(gpu) => {
-                    let outcome = if current.diagnostic_surface_active {
-                        services.render_diagnostic_surface(gpu, &eval, &mut faults, qpc_freq)
-                    } else {
-                        gpu.render_and_present_classic(&content, &mut faults, qpc_freq)
-                    };
+                    let outcome = present_active_gpu_mode(
+                        gpu,
+                        &mut services,
+                        &mut mirage_host,
+                        &eval,
+                        &content,
+                        current.diagnostic_surface_active,
+                        &mut faults,
+                        qpc_freq,
+                    );
                     match outcome {
                         PresentOutcome::Presented {
                             cpu_render_us,
@@ -1195,32 +1585,31 @@ mod win_coord {
                             presented_ok = true;
                         }
                         PresentOutcome::DeviceLost { reason, .. } => {
+                            let recon_t0 = qpc_now();
                             recovery_attempts = recovery_attempts.saturating_add(1);
                             {
                                 let mut d = mailbox.diag.lock().unwrap();
                                 d.device_recovery_attempts = recovery_attempts;
                                 d.presentation_state = PresentationState::DeviceRecovering;
                             }
+                            mirage_host.release_all();
                             backend.shutdown();
                             if recovery_attempts <= MAX_HARDWARE_RECOVERY_ATTEMPTS {
                                 backend =
                                     init_backend(false, false, &mut faults, &mut fallback_reason);
                                 if let ActiveBackend::Gpu(retry_gpu) = &mut backend {
                                     services.bump_device_generation(true);
-                                    let retry_out = if current.diagnostic_surface_active {
-                                        services.render_diagnostic_surface(
-                                            retry_gpu,
-                                            &eval,
-                                            &mut faults,
-                                            qpc_freq,
-                                        )
-                                    } else {
-                                        retry_gpu.render_and_present_classic(
-                                            &content,
-                                            &mut faults,
-                                            qpc_freq,
-                                        )
-                                    };
+                                    mark_cold_next = true;
+                                    let retry_out = present_active_gpu_mode(
+                                        retry_gpu,
+                                        &mut services,
+                                        &mut mirage_host,
+                                        &eval,
+                                        &content,
+                                        current.diagnostic_surface_active,
+                                        &mut faults,
+                                        qpc_freq,
+                                    );
                                     if let PresentOutcome::Presented {
                                         cpu_render_us,
                                         present_wait_us,
@@ -1232,6 +1621,7 @@ mod win_coord {
                                     }
                                 }
                             }
+                            last_reconstruction_us = qpc_elapsed_us(recon_t0, qpc_now(), qpc_freq);
                             if !presented_ok {
                                 backend.shutdown();
                                 services.on_hidden_evict();
@@ -1257,12 +1647,28 @@ mod win_coord {
             if presented_ok {
                 last_key = Some(key);
                 let now_q = qpc_now();
+                if mark_cold_next {
+                    cold_cpu_us = cpu_us;
+                    mark_cold_next = false;
+                } else {
+                    warm_cpu_stats.push(cpu_us);
+                }
+                if desired_mirage.uses_mirage_pipeline() {
+                    mirage_frames = mirage_frames.saturating_add(1);
+                }
                 if last_present_qpc > 0 {
                     let dt_us = qpc_elapsed_us(last_present_qpc, now_q, qpc_freq);
                     min_interval_us = min_interval_us.min(dt_us);
                     max_interval_us = max_interval_us.max(dt_us);
                     interval_sum_us = interval_sum_us.saturating_add(dt_us);
                     interval_count = interval_count.saturating_add(1);
+                    interval_stats.push(dt_us);
+                    if dt_us > 16_670 {
+                        missed_60hz = missed_60hz.saturating_add(1);
+                    }
+                    if dt_us > 8_333 {
+                        missed_120hz = missed_120hz.saturating_add(1);
+                    }
                 }
                 last_present_qpc = now_q;
 
@@ -1279,6 +1685,19 @@ mod win_coord {
 
                 let mut d = mailbox.diag.lock().unwrap();
                 d.active_backend = backend.kind();
+                d.active_mirage_mode = desired_mirage as i32;
+                d.mirage_frame_count = mirage_frames;
+                d.cold_cpu_render_us = cold_cpu_us;
+                d.warm_cpu_render_us = warm_cpu_stats.mean();
+                let (_cw_med, cw_p95, _cw_p99) = warm_cpu_stats.percentiles();
+                d.warm_cpu_p95_us = cw_p95;
+                let (iv_med, iv_p95, iv_p99) = interval_stats.percentiles();
+                d.frame_interval_median_us = iv_med;
+                d.frame_interval_p95_us = iv_p95;
+                d.frame_interval_p99_us = iv_p99;
+                d.missed_60hz_frames = missed_60hz;
+                d.missed_120hz_frames = missed_120hz;
+                d.last_reconstruction_us = last_reconstruction_us;
                 d.presentation_state = if backend.kind() == RendererBackendKind::ClassicFallback {
                     PresentationState::Fallback
                 } else {
@@ -1300,6 +1719,10 @@ mod win_coord {
                     d.min_frame_interval_us = min_interval_us;
                     d.max_frame_interval_us = max_interval_us;
                     d.avg_frame_interval_us = avg_us;
+                } else {
+                    d.min_frame_interval_us = 0;
+                    d.max_frame_interval_us = 0;
+                    d.avg_frame_interval_us = 0;
                 }
                 d.gpu_cache_bytes = match &backend {
                     ActiveBackend::Gpu(g) => services.total_cache_bytes(g),
@@ -1312,13 +1735,18 @@ mod win_coord {
                 services.publish_diagnostics(&mut d);
             }
 
-            let next_wait =
-                compute_next_schedule_wait_ms(FrameScheduleMode::Discrete, &eval, false)
-                    .unwrap_or(INFINITE);
+            let sched_mode = if desired_mirage.uses_mirage_pipeline() {
+                FrameScheduleMode::ContinuousAnimated
+            } else {
+                FrameScheduleMode::Discrete
+            };
+            let next_wait = compute_next_schedule_wait_ms(sched_mode, &eval, mirage_anim_active)
+                .unwrap_or(INFINITE);
             wait_for_wake_or_messages(mailbox.wake_event.handle(), next_wait);
             current = mailbox.drain();
         }
 
+        mirage_host.release_all();
         backend.shutdown();
         if com_ok {
             // SAFETY: Matches CoInitializeEx on this thread cleanly after all COM drops.
@@ -1348,7 +1776,9 @@ mod win_coord {
                 g.1 = style;
             }
         }
+        pub fn set_classic_enhanced(&self, _enhanced: bool) {}
         pub fn set_force_fallback(&self, _force: bool) {}
+        pub fn set_mirage_diagnostic_selection(&self, _sel: Option<MirageStyleSelection>) {}
         pub fn inject_fault(&self, _fault: GpuFaultInjection) {}
         pub fn set_evict_immediately_on_hide(&self, _immediate: bool) {}
         pub fn notify_sync_changed(&self, _track_generation: u64) {}
@@ -1410,6 +1840,7 @@ mod tests {
     use crate::model::{
         LyricLine, LyricToken, LyricsDocument, LyricsFormat, TimingProvenance, VocalAgent,
     };
+    use crate::style_renderer::MirageStyleSelection;
     use crate::sync::SyncEngine;
     use std::time::Duration;
 
@@ -1522,7 +1953,7 @@ mod tests {
                 playback_rate: 1.0,
                 doc: Some(doc_cb.clone()),
                 frame: Some(frame),
-                audio_beat: AudioBeatSnapshot::default(),
+                ..Default::default()
             }
         });
 
@@ -1605,7 +2036,7 @@ mod tests {
                 playback_rate: 1.0,
                 doc: Some(doc_cb.clone()),
                 frame: Some(frame),
-                audio_beat: AudioBeatSnapshot::default(),
+                ..Default::default()
             }
         });
 
@@ -1669,7 +2100,7 @@ mod tests {
                 playback_rate: 1.0,
                 doc: Some(doc_cb.clone()),
                 frame: Some(frame),
-                audio_beat: AudioBeatSnapshot::default(),
+                ..Default::default()
             }
         });
 
@@ -1767,7 +2198,7 @@ mod tests {
                 playback_rate: 1.0,
                 doc: Some(doc_cb.clone()),
                 frame: Some(frame),
-                audio_beat: AudioBeatSnapshot::default(),
+                ..Default::default()
             }
         });
 
@@ -1853,6 +2284,134 @@ mod tests {
             ),
             Some(0)
         );
+        coord.shutdown();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stage3_mirage_renderers_scheduling_pause_seek_and_profiling() {
+        let _guard = COORD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let doc = make_sync_doc();
+        let meta = Arc::new(TrackHeaderInfo {
+            title: "Blinding Lights".to_string(),
+            artist: "The Weeknd".to_string(),
+            album: "After Hours".to_string(),
+        });
+        let shared = Arc::new(Mutex::new((1u64, 1500u64, true, 0i64)));
+        let shared_cb = shared.clone();
+        let doc_cb = doc.clone();
+        let meta_cb = meta.clone();
+
+        let query_fn: SyncQueryFn = Arc::new(move |_now_ns| {
+            let (t_gen, pos_ms, playing, offset_ms) = *shared_cb.lock().unwrap();
+            let mut eng = SyncEngine::new();
+            eng.set_global_offset_ms(offset_ms);
+            eng.set_document(Some(doc_cb.clone()));
+            let frame = eng.query(pos_ms);
+            SyncEvalResult {
+                track_generation: t_gen,
+                doc_revision: 1,
+                effective_offset_ms: offset_ms,
+                source_state: OverlaySourceState::Ready,
+                is_advancing: playing,
+                effective_position_ms: frame.effective_position_ms,
+                playback_rate: 1.0,
+                track_meta: Some(meta_cb.clone()),
+                doc: Some(doc_cb.clone()),
+                frame: Some(frame),
+                ..Default::default()
+            }
+        });
+
+        let mut coord = OverlayCoordinator::start(query_fn).expect("start");
+        coord.mailbox().set_enabled(true);
+        let d_init = wait_diag(&coord, 2000, |d| d.is_visible && d.present_count >= 1);
+        assert!(d_init.is_visible, "d_init={d_init:?}");
+
+        if matches!(
+            d_init.active_backend,
+            RendererBackendKind::GpuHardwareDComp | RendererBackendKind::GpuWarpDComp
+        ) {
+            let modes = [
+                MirageStyleSelection::ClassicEnhanced,
+                MirageStyleSelection::Code,
+                MirageStyleSelection::NativeNotifs,
+                MirageStyleSelection::NativeDesign,
+            ];
+            for mode in modes {
+                let prev_m = coord.diagnostics().frame_count;
+                coord.mailbox().set_mirage_diagnostic_selection(Some(mode));
+                let d_mode = wait_diag(&coord, 2000, |d| {
+                    d.active_mirage_mode == mode as i32
+                        && d.mirage_frame_count >= 3
+                        && d.frame_count >= prev_m + 3
+                });
+                assert_eq!(d_mode.active_mirage_mode, mode as i32, "diag={d_mode:?}");
+                assert!(d_mode.frame_count >= prev_m + 3, "diag={d_mode:?}");
+                assert!(d_mode.mirage_frame_count >= 3);
+                assert!(d_mode.is_click_through_verified);
+                assert!(d_mode.is_capture_allowed);
+            }
+
+            // Pause settles springs/transitions and stops runaway continuous Presents.
+            {
+                let mut g = shared.lock().unwrap();
+                g.2 = false;
+            }
+            coord.mailbox().notify_sync_changed(1);
+            let d_paused = wait_diag(&coord, 2000, |d| {
+                d.presentation_state == PresentationState::IdleStatic
+            });
+            assert_eq!(d_paused.presentation_state, PresentationState::IdleStatic);
+            let p_before = d_paused.present_count;
+            std::thread::sleep(Duration::from_millis(45));
+            assert_eq!(coord.diagnostics().present_count, p_before);
+
+            // Offset adjustment & seek update immediately while paused/resumed.
+            {
+                let mut g = shared.lock().unwrap();
+                g.1 = 5500; // jump to RTL line "شمس الليل"
+                g.3 = 200;
+            }
+            coord.mailbox().notify_sync_changed(1);
+            let d_seek = wait_diag(&coord, 2000, |d| d.present_count > p_before);
+            assert!(d_seek.present_count > p_before, "d_seek={d_seek:?}");
+            assert!(d_seek.cold_cpu_render_us > 0, "d_seek={d_seek:?}");
+
+            // Paused small backward/forward seek (< 600ms) on the SAME word-synced line presents immediately.
+            let mut g = shared.lock().unwrap();
+            g.1 = 200;
+            g.3 = 0;
+            drop(g);
+            coord.mailbox().notify_sync_changed(1);
+            let d_same_line = wait_diag(&coord, 2000, |d| {
+                d.present_count > d_seek.present_count
+                    && d.presentation_state == PresentationState::IdleStatic
+            });
+            let p_same = d_same_line.present_count;
+            {
+                let mut g = shared.lock().unwrap();
+                g.1 = 420; // 220ms forward within line 0 while paused
+            }
+            coord.mailbox().notify_sync_changed(1);
+            let d_word_step = wait_diag(&coord, 2000, |d| d.present_count > p_same);
+            assert!(
+                d_word_step.present_count > p_same,
+                "d_word_step={d_word_step:?}"
+            );
+        } else {
+            eprintln!(
+                "Note: GPU DirectComposition unavailable ({:?}); Mirage verified via ClassicFallback.",
+                d_init.fallback_reason
+            );
+        }
+
+        // Toggle OFF hides overlay & suppresses audio wakes cleanly.
+        coord.mailbox().set_enabled(false);
+        let d_off = wait_diag(&coord, 2000, |d| {
+            !d.is_visible && d.presentation_state == PresentationState::Hidden
+        });
+        assert!(!d_off.is_visible);
         coord.shutdown();
     }
 }

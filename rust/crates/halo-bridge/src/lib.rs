@@ -15,7 +15,9 @@ use halo_lyrics::cache::LyricsCache;
 use halo_lyrics::clock::{
     ClockConfidence, ClockPlaybackStatus, PlaybackClock, PlaybackObservation, monotonic_now_ns,
 };
-use halo_lyrics::coordinator::{OverlayCoordinator, OverlayMailbox, SyncEvalResult, SyncQueryFn};
+use halo_lyrics::coordinator::{
+    OverlayCoordinator, OverlayMailbox, SyncEvalResult, SyncQueryFn, TrackHeaderInfo,
+};
 use halo_lyrics::gpu_resources::{
     ArtworkPixelFormat, ArtworkSubmission, MAX_ARTWORK_DIM, MAX_ARTWORK_TEXTURE_BYTES,
     checked_bgra_byte_len,
@@ -32,13 +34,14 @@ use halo_lyrics::provider::orchestrator::{
     FetchEvent, LyricsOrchestrator, OrchestratorConfig, OrchestratorStats, RequestOutcome,
 };
 use halo_lyrics::provider::{build_default_http_client, default_providers};
+use halo_lyrics::style_renderer::MirageStyleSelection;
 use halo_lyrics::sync::SyncEngine;
 use tokio::sync::watch;
 
 /// ABI major version (incremented on breaking layout or signature changes).
 pub const HALO_BRIDGE_ABI_VERSION_MAJOR: u32 = 1;
 /// ABI minor version (incremented on backwards-compatible additions).
-pub const HALO_BRIDGE_ABI_VERSION_MINOR: u32 = 5;
+pub const HALO_BRIDGE_ABI_VERSION_MINOR: u32 = 7;
 /// Packed ABI version: `(MAJOR << 16) | MINOR`.
 pub const HALO_BRIDGE_ABI_VERSION: u32 =
     (HALO_BRIDGE_ABI_VERSION_MAJOR << 16) | HALO_BRIDGE_ABI_VERSION_MINOR;
@@ -470,6 +473,44 @@ impl HaloSpectrumDiagnostics {
     }
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HaloMirageDiagnostics {
+    pub struct_size: u32,
+    pub active_mirage_mode: i32,
+    pub mirage_frame_count: u64,
+    pub cold_cpu_render_us: u64,
+    pub warm_cpu_render_us: u64,
+    pub warm_cpu_p95_us: u64,
+    pub frame_interval_median_us: u64,
+    pub frame_interval_p95_us: u64,
+    pub frame_interval_p99_us: u64,
+    pub missed_60hz_frames: u64,
+    pub missed_120hz_frames: u64,
+    pub atlas_upload_count: u64,
+    pub last_reconstruction_us: u64,
+}
+
+impl HaloMirageDiagnostics {
+    fn from_snapshot(s: &OverlayDiagnosticsSnapshot) -> Self {
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            active_mirage_mode: s.active_mirage_mode,
+            mirage_frame_count: s.mirage_frame_count,
+            cold_cpu_render_us: s.cold_cpu_render_us,
+            warm_cpu_render_us: s.warm_cpu_render_us,
+            warm_cpu_p95_us: s.warm_cpu_p95_us,
+            frame_interval_median_us: s.frame_interval_median_us,
+            frame_interval_p95_us: s.frame_interval_p95_us,
+            frame_interval_p99_us: s.frame_interval_p99_us,
+            missed_60hz_frames: s.missed_60hz_frames,
+            missed_120hz_frames: s.missed_120hz_frames,
+            atlas_upload_count: s.atlas_upload_count,
+            last_reconstruction_us: s.last_reconstruction_us,
+        }
+    }
+}
+
 impl HaloLyricsState {
     fn empty() -> Self {
         Self {
@@ -704,6 +745,8 @@ struct BridgeState {
     cache_hit: bool,
     active_generation: Arc<AtomicU64>,
     document_generation: u64,
+    doc_revision: u64,
+    track_header: Option<Arc<TrackHeaderInfo>>,
     latest: StoredSnapshot,
     clock: PlaybackClock,
     sync_engine: SyncEngine,
@@ -734,6 +777,8 @@ impl BridgeState {
             cache_hit: false,
             active_generation,
             document_generation: 0,
+            doc_revision: 0,
+            track_header: None,
             latest: StoredSnapshot::new(),
             clock: PlaybackClock::new(),
             sync_engine: SyncEngine::new(),
@@ -784,10 +829,13 @@ fn query_overlay_sync_eval(expected_epoch: u64, now_ns: u64) -> SyncEvalResult {
         );
         let eval = SyncEvalResult {
             track_generation: active_gen,
+            doc_revision: state.doc_revision,
+            effective_offset_ms: state.sync_engine.total_offset_ms(),
             source_state,
             is_advancing: est.is_advancing,
             effective_position_ms: effective_ms,
             playback_rate: state.latest.playback_rate,
+            track_meta: state.track_header.clone(),
             doc,
             frame,
             audio_beat: OverlayAudioBeatSnapshot::default(),
@@ -864,7 +912,12 @@ fn apply_fetch_event(expected_epoch: u64, event: FetchEvent) {
                         RequestOutcome::CacheHitMemory | RequestOutcome::CacheHitDisk
                     );
                     install_lyrics_document(state, generation, d, from_cache);
-                } else {
+                } else if state.document_generation != generation
+                    || !matches!(
+                        state.lyrics_status,
+                        HaloLyricsStatus::Ready | HaloLyricsStatus::Instrumental
+                    )
+                {
                     state.cache_hit = false;
                     state.lyrics_status = match outcome {
                         RequestOutcome::OfflineMiss => HaloLyricsStatus::OfflineMiss,
@@ -887,6 +940,7 @@ fn install_lyrics_document(
     cache_hit: bool,
 ) {
     state.document_generation = generation;
+    state.doc_revision = state.doc_revision.saturating_add(1);
     state.cache_hit = cache_hit;
     state.lyrics_status = if doc.instrumental {
         HaloLyricsStatus::Instrumental
@@ -1214,6 +1268,14 @@ pub unsafe extern "C" fn halo_bridge_submit_snapshot(snapshot: *const HaloPlayba
         } else {
             1.0
         };
+
+        if track_changed || state.track_header.is_none() {
+            state.track_header = Some(Arc::new(TrackHeaderInfo {
+                title: state.latest.title.clone(),
+                artist: state.latest.artist.clone(),
+                album: state.latest.album.clone(),
+            }));
+        }
 
         state.has_snapshot = true;
         state.snapshots_accepted += 1;
@@ -1730,6 +1792,23 @@ pub extern "C" fn halo_bridge_set_lyrics_style(style_kind: i32) -> i32 {
     })
 }
 
+/// Enables (`1`) or disables (`0`) Classic Enhanced progressive word glow when
+/// `LyricsRenderStyle::Classic` (`0`) is selected in production.
+#[unsafe(no_mangle)]
+pub extern "C" fn halo_bridge_set_classic_enhanced(enabled: u8) -> i32 {
+    ffi_guard(|| {
+        let mailbox = match BRIDGE_STATE.lock() {
+            Ok(g) => match g.as_ref() {
+                Some(s) => s.mailbox.clone(),
+                None => return HaloBridgeStatus::NotInitialized,
+            },
+            Err(_) => return HaloBridgeStatus::Poisoned,
+        };
+        mailbox.set_classic_enhanced(enabled != 0);
+        HaloBridgeStatus::Ok
+    })
+}
+
 /// Legacy compatibility tick; the dedicated Rust overlay thread renders autonomously at render cadence.
 #[unsafe(no_mangle)]
 pub extern "C" fn halo_bridge_update_lyrics_overlay(_now_monotonic_ns: u64) -> i32 {
@@ -1999,6 +2078,64 @@ pub extern "C" fn halo_bridge_set_spectrum_diagnostic_surface(enabled: u8) -> i3
             Err(_) => return HaloBridgeStatus::Poisoned,
         };
         mailbox.set_diagnostic_surface_active(enabled != 0);
+        HaloBridgeStatus::Ok
+    })
+}
+
+/// Internal diagnostic selection for Stage 3 Mirage styles (`style_id = -1` clears override).
+#[unsafe(no_mangle)]
+pub extern "C" fn halo_bridge_set_mirage_diagnostic_mode(
+    style_id: i32,
+    classic_enhanced: u8,
+) -> i32 {
+    ffi_guard(|| {
+        let selection = if style_id < 0 {
+            None
+        } else {
+            let Some(sel) =
+                MirageStyleSelection::from_diagnostic_args(style_id, classic_enhanced != 0)
+            else {
+                return HaloBridgeStatus::InvalidArgument;
+            };
+            Some(sel)
+        };
+        let mailbox = match BRIDGE_STATE.lock() {
+            Ok(g) => match g.as_ref() {
+                Some(s) => s.mailbox.clone(),
+                None => return HaloBridgeStatus::NotInitialized,
+            },
+            Err(_) => return HaloBridgeStatus::Poisoned,
+        };
+        mailbox.set_mirage_diagnostic_selection(selection);
+        HaloBridgeStatus::Ok
+    })
+}
+
+/// Copies Stage 3 Mirage profiling and frame-pacing telemetry into `out_diag`.
+///
+/// # Safety
+/// `out_diag` must point to a writable `HaloMirageDiagnostics` with `struct_size` initialized.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn halo_bridge_get_mirage_diagnostics(
+    out_diag: *mut HaloMirageDiagnostics,
+) -> i32 {
+    ffi_guard(|| {
+        if out_diag.is_null() {
+            return HaloBridgeStatus::NullPointer;
+        }
+        // SAFETY: Validated non-null caller pointer.
+        let out = unsafe { &mut *out_diag };
+        if out.struct_size != size_of::<HaloMirageDiagnostics>() as u32 {
+            return HaloBridgeStatus::InvalidArgument;
+        }
+        let mailbox = match BRIDGE_STATE.lock() {
+            Ok(g) => match g.as_ref() {
+                Some(s) => s.mailbox.clone(),
+                None => return HaloBridgeStatus::NotInitialized,
+            },
+            Err(_) => return HaloBridgeStatus::Poisoned,
+        };
+        *out = HaloMirageDiagnostics::from_snapshot(&mailbox.diagnostics());
         HaloBridgeStatus::Ok
     })
 }
@@ -2504,13 +2641,43 @@ mod tests {
             HaloBridgeStatus::Ok as i32
         );
 
-        // Reserved unimplemented styles 1..=6 must be rejected without mutating state.
-        for reserved_id in 1..=6 {
+        // Reserved unimplemented styles 1..=3 must be rejected; implemented styles 0, 4, 5, 6 succeed.
+        for reserved_id in 1..=3 {
             assert_eq!(
                 halo_bridge_set_lyrics_style(reserved_id),
                 HaloBridgeStatus::InvalidArgument as i32
             );
         }
+        for implemented_id in [0, 4, 5, 6] {
+            assert_eq!(
+                halo_bridge_set_lyrics_style(implemented_id),
+                HaloBridgeStatus::Ok as i32
+            );
+        }
+        assert_eq!(
+            halo_bridge_set_classic_enhanced(1),
+            HaloBridgeStatus::Ok as i32
+        );
+        assert_eq!(
+            halo_bridge_set_classic_enhanced(0),
+            HaloBridgeStatus::Ok as i32
+        );
+        assert_eq!(halo_bridge_set_lyrics_style(0), HaloBridgeStatus::Ok as i32);
+        for implemented_id in [0, 4, 5, 6] {
+            assert_eq!(
+                halo_bridge_set_lyrics_style(implemented_id),
+                HaloBridgeStatus::Ok as i32
+            );
+        }
+        assert_eq!(
+            halo_bridge_set_classic_enhanced(1),
+            HaloBridgeStatus::Ok as i32
+        );
+        assert_eq!(
+            halo_bridge_set_classic_enhanced(0),
+            HaloBridgeStatus::Ok as i32
+        );
+        assert_eq!(halo_bridge_set_lyrics_style(0), HaloBridgeStatus::Ok as i32);
 
         // Null / size mismatch / non-finite floats must be rejected safely.
         // SAFETY: Explicit null pointer test.
@@ -2799,6 +2966,159 @@ mod tests {
             );
         }
 
+        assert_eq!(halo_bridge_shutdown(), HaloBridgeStatus::Ok as i32);
+    }
+
+    #[test]
+    fn stage3_mirage_abi_styles_pause_seek_and_profiling() {
+        use std::mem::{align_of, offset_of};
+
+        assert_eq!(size_of::<HaloMirageDiagnostics>(), 96);
+        assert_eq!(align_of::<HaloMirageDiagnostics>(), 8);
+        assert_eq!(offset_of!(HaloMirageDiagnostics, active_mirage_mode), 4);
+        assert_eq!(
+            offset_of!(HaloMirageDiagnostics, last_reconstruction_us),
+            88
+        );
+
+        let _guard = TEST_LOCK.lock().unwrap();
+        let _ = halo_bridge_shutdown();
+        assert_eq!(
+            halo_bridge_init(HALO_BRIDGE_ABI_VERSION),
+            HaloBridgeStatus::Ok as i32
+        );
+
+        // Public selector accepts implemented styles (0, 4, 5, 6) and rejects reserved 1..=3.
+        for unimpl_id in 1..=3 {
+            assert_eq!(
+                halo_bridge_set_lyrics_style(unimpl_id),
+                HaloBridgeStatus::InvalidArgument as i32
+            );
+        }
+        for impl_id in [0, 4, 5, 6] {
+            assert_eq!(
+                halo_bridge_set_lyrics_style(impl_id),
+                HaloBridgeStatus::Ok as i32
+            );
+        }
+        assert_eq!(
+            halo_bridge_set_classic_enhanced(1),
+            HaloBridgeStatus::Ok as i32
+        );
+        assert_eq!(
+            halo_bridge_set_classic_enhanced(0),
+            HaloBridgeStatus::Ok as i32
+        );
+        assert_eq!(halo_bridge_set_lyrics_style(0), HaloBridgeStatus::Ok as i32);
+        for impl_id in [0, 4, 5, 6] {
+            assert_eq!(
+                halo_bridge_set_lyrics_style(impl_id),
+                HaloBridgeStatus::Ok as i32
+            );
+        }
+        assert_eq!(
+            halo_bridge_set_classic_enhanced(1),
+            HaloBridgeStatus::Ok as i32
+        );
+        assert_eq!(
+            halo_bridge_set_classic_enhanced(0),
+            HaloBridgeStatus::Ok as i32
+        );
+        assert_eq!(halo_bridge_set_lyrics_style(0), HaloBridgeStatus::Ok as i32);
+
+        // Diagnostic selector accepts 0 (classic/enhanced), 4 (Code), 5 (NativeDesign), 6 (NativeNotifs),
+        // and rejects reserved GPU-shader IDs 1..=3 cleanly.
+        for bad_diag in [1, 2, 3, 99] {
+            assert_eq!(
+                halo_bridge_set_mirage_diagnostic_mode(bad_diag, 0),
+                HaloBridgeStatus::InvalidArgument as i32
+            );
+        }
+
+        let now = monotonic_now_ns();
+        let mut snap = base_snapshot(1);
+        snap.track_generation = 300;
+        snap.observed_monotonic_ns = now;
+        snap.position_anchor_monotonic_ns = now;
+        snap.position_100ns = 1_500 * 10_000;
+        assert_eq!(
+            // SAFETY: Valid stack snapshot reference.
+            unsafe { halo_bridge_submit_snapshot(&snap) },
+            HaloBridgeStatus::Ok as i32
+        );
+
+        let lrc = "[00:01.00]<00:01.00>Hello <00:01.50>👍🏽 <00:02.00>👨‍👩‍👧‍👦\n[00:04.00]مرحبا بالعالم\n[00:07.00]Driving down the city road";
+        assert_eq!(
+            // SAFETY: Valid UTF-8 slices for synchronous FFI call.
+            unsafe {
+                halo_bridge_submit_synthetic_lyrics(300, 2, make_slice("lastwave"), make_slice(lrc))
+            },
+            HaloBridgeStatus::Ok as i32
+        );
+        assert_eq!(
+            halo_bridge_set_lyrics_enabled(1),
+            HaloBridgeStatus::Ok as i32
+        );
+
+        let mut ov = HaloOverlayDiagnostics::from_snapshot(&OverlayDiagnosticsSnapshot::default());
+        let deadline = std::time::Instant::now() + Duration::from_millis(2000);
+        while std::time::Instant::now() < deadline {
+            assert_eq!(
+                // SAFETY: Valid stack struct pointer.
+                unsafe { halo_bridge_get_overlay_diagnostics(&mut ov) },
+                HaloBridgeStatus::Ok as i32
+            );
+            if ov.is_visible == 1 && ov.present_count >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        let mut mirage =
+            HaloMirageDiagnostics::from_snapshot(&OverlayDiagnosticsSnapshot::default());
+        if matches!(ov.active_backend, 1 | 2) {
+            for (style_id, enhanced, expected_mode) in [
+                (0, 1u8, 1i32),
+                (4, 0u8, 4i32),
+                (6, 0u8, 6i32),
+                (5, 0u8, 5i32),
+            ] {
+                let base_frames = if mirage.active_mirage_mode == expected_mode {
+                    mirage.mirage_frame_count
+                } else {
+                    0
+                };
+                assert_eq!(
+                    halo_bridge_set_mirage_diagnostic_mode(style_id, enhanced),
+                    HaloBridgeStatus::Ok as i32
+                );
+                let m_deadline = std::time::Instant::now() + Duration::from_millis(2000);
+                while std::time::Instant::now() < m_deadline {
+                    assert_eq!(
+                        // SAFETY: Valid stack struct pointer.
+                        unsafe { halo_bridge_get_mirage_diagnostics(&mut mirage) },
+                        HaloBridgeStatus::Ok as i32
+                    );
+                    if mirage.active_mirage_mode == expected_mode
+                        && mirage.mirage_frame_count >= base_frames + 3
+                    {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(15));
+                }
+                assert_eq!(mirage.active_mirage_mode, expected_mode);
+                assert!(
+                    mirage.mirage_frame_count >= base_frames + 3,
+                    "mirage={mirage:?}"
+                );
+            }
+            assert!(mirage.cold_cpu_render_us > 0, "mirage={mirage:?}");
+        }
+
+        assert_eq!(
+            halo_bridge_set_mirage_diagnostic_mode(-1, 0),
+            HaloBridgeStatus::Ok as i32
+        );
         assert_eq!(halo_bridge_shutdown(), HaloBridgeStatus::Ok as i32);
     }
 }

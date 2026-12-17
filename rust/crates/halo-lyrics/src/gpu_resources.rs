@@ -64,15 +64,16 @@ pub enum SpriteKind {
     SoftGlowMask = 1,
     AmbientParticle = 2,
     RoundedIconBg = 3,
-    GlyphMessage = 4,
+    AppMessages = 4,
     GlyphMusic = 5,
-    GlyphNotes = 6,
-    GlyphNotification = 7,
-    GlyphMapPin = 8,
+    AppNotes = 6,
+    AppMail = 7,
+    AppMaps = 8,
+    AppMusic = 9,
 }
 
 impl SpriteKind {
-    pub const COUNT: usize = 9;
+    pub const COUNT: usize = 10;
 
     pub const fn size_px(self) -> u32 {
         match self {
@@ -80,11 +81,12 @@ impl SpriteKind {
             Self::SoftGlowMask => 128,
             Self::AmbientParticle => 64,
             Self::RoundedIconBg
-            | Self::GlyphMessage
+            | Self::AppMessages
             | Self::GlyphMusic
-            | Self::GlyphNotes
-            | Self::GlyphNotification
-            | Self::GlyphMapPin => 96,
+            | Self::AppNotes
+            | Self::AppMail
+            | Self::AppMusic
+            | Self::AppMaps => 96,
         }
     }
 
@@ -94,11 +96,12 @@ impl SpriteKind {
             Self::SoftGlowMask,
             Self::AmbientParticle,
             Self::RoundedIconBg,
-            Self::GlyphMessage,
+            Self::AppMessages,
             Self::GlyphMusic,
-            Self::GlyphNotes,
-            Self::GlyphNotification,
-            Self::GlyphMapPin,
+            Self::AppNotes,
+            Self::AppMail,
+            Self::AppMaps,
+            Self::AppMusic,
         ]
     }
 }
@@ -129,6 +132,86 @@ fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     let denom = (bax * bax + bay * bay).max(1e-6);
     let h = ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0);
     ((pax - bax * h).powi(2) + (pay - bay * h).powi(2)).sqrt()
+}
+
+fn app_icon_pixel(kind: SpriteKind, x: f32, y: f32, aa: f32) -> [u8; 4] {
+    let mask = |d: f32| (0.5 - d / (2.0 * aa)).clamp(0.0, 1.0);
+    let edge = sd_rounded_box(x, y, 1.0, 1.0, 0.48);
+    let t = (y + 1.0) * 0.5;
+    let (mut color, white) = match kind {
+        SpriteKind::AppMessages => {
+            let oval = (x.hypot((y + 0.09) * 1.18) - 0.61)
+                .min(sd_segment(x, y, -0.24, 0.35, -0.44, 0.51) - 0.065);
+            (
+                [0.26 - 0.22 * t, 0.95 - 0.19 * t, 0.36 - 0.18 * t],
+                mask(oval),
+            )
+        }
+        SpriteKind::AppMusic => {
+            let head = |u: f32, v: f32| u.hypot((v + u * 0.28) * 1.21) - 0.195;
+            let left =
+                head(x + 0.30, y - 0.32).min(sd_segment(x, y, -0.15, 0.30, -0.15, -0.37) - 0.043);
+            let right =
+                head(x - 0.30, y - 0.19).min(sd_segment(x, y, 0.45, 0.17, 0.45, -0.50) - 0.043);
+            let beam = sd_rounded_box(x - 0.15, y + 0.31 + x * 0.22, 0.343, 0.125, 0.042);
+            (
+                [1.0 - 0.10 * t, 0.27 - 0.19 * t, 0.40 - 0.18 * t],
+                mask(left.min(right).min(beam)),
+            )
+        }
+        SpriteKind::AppMail => {
+            let body = sd_rounded_box(x, y, 0.65, 0.435, 0.10);
+            let fold = sd_segment(x.abs(), y, 0.0, 0.09, 0.65, -0.40) - 0.035;
+            let seam = sd_segment(x.abs(), y, 0.13, 0.0, 0.65, 0.40) - 0.017;
+            (
+                [0.08, 0.65 - 0.23 * t, 1.0],
+                mask(body.max(-fold).max(-seam)),
+            )
+        }
+        SpriteKind::AppNotes => {
+            let rule = (y - 0.09).abs().min((y - 0.38).abs()).min((y - 0.67).abs());
+            let dashed = y + 0.21;
+            let line = x.abs() < 0.80
+                && (rule < 0.022 || (dashed.abs() < 0.022 && (x * 9.0).fract().abs() < 0.68));
+            let paper = if line {
+                [0.76, 0.79, 0.82]
+            } else {
+                [0.99, 0.99, 0.99]
+            };
+            (if y < -0.36 { [1.0, 0.82, 0.13] } else { paper }, 0.0)
+        }
+        SpriteKind::AppMaps => {
+            let (u, v) = (x - 0.26, y - 0.26);
+            let pin = u.hypot(v);
+            let mut map = if x < -0.12 && y < -0.16 {
+                [0.53, 0.90, 0.57]
+            } else if x > 0.18 && y > 0.0 {
+                [0.38, 0.71, 1.0]
+            } else {
+                [0.97, 0.95, 0.91]
+            };
+            if (x * 0.83 + y - 0.05).abs() < 0.16 {
+                map = [1.0, 0.77, 0.20];
+            }
+            if sd_rounded_box(x + 0.50, y + 0.55, 0.27, 0.20, 0.06) < 0.0 {
+                map = [0.07, 0.68, 0.35];
+            }
+            if pin < 0.43 {
+                map = [0.0, 0.48, 1.0];
+            }
+            let arrow = (u.abs() - 0.12 - v * 0.40).max(v - 0.07 - u.abs() * 0.68);
+            (
+                map,
+                mask((pin - 0.43).abs() - 0.027).max(mask(arrow.max(pin - 0.32))),
+            )
+        }
+        _ => unreachable!(),
+    };
+    let gloss = 0.28 * (1.0 - t * 2.5).max(0.0) + 0.22 * mask(-edge - 0.025);
+    for c in &mut color {
+        *c += (1.0 - *c) * white.max(gloss);
+    }
+    premul_pixel(color[0], color[1], color[2], mask(edge))
 }
 
 /// Generates strictly premultiplied BGRA8 CPU pixel data for `kind`.
@@ -168,13 +251,6 @@ pub fn generate_procedural_sprite(kind: SpriteKind) -> Vec<u8> {
                     let tint = 0.14 + 0.08 * (1.0 - (ny + 1.0) * 0.5);
                     premul_pixel(tint, tint + 0.02, tint + 0.06, mask * 0.88)
                 }
-                SpriteKind::GlyphMessage => {
-                    let d_box = sd_rounded_box(nx, ny + 0.05, 0.58, 0.44, 0.16);
-                    let d_tail = sd_segment(nx, ny, -0.22, 0.34, -0.44, 0.54) - 0.11;
-                    let d = d_box.min(d_tail);
-                    let mask = ((aa_px - d) / (2.0 * aa_px)).clamp(0.0, 1.0);
-                    premul_pixel(1.0, 1.0, 1.0, mask)
-                }
                 SpriteKind::GlyphMusic => {
                     let d_head = ((nx + 0.16).powi(2) + (ny - 0.30).powi(2)).sqrt() - 0.22;
                     let d_stem = sd_segment(nx, ny, 0.04, 0.30, 0.04, -0.48) - 0.07;
@@ -183,34 +259,7 @@ pub fn generate_procedural_sprite(kind: SpriteKind) -> Vec<u8> {
                     let mask = ((aa_px - d) / (2.0 * aa_px)).clamp(0.0, 1.0);
                     premul_pixel(1.0, 1.0, 1.0, mask)
                 }
-                SpriteKind::GlyphNotes => {
-                    let outer = sd_rounded_box(nx, ny, 0.52, 0.62, 0.12);
-                    let line1 = sd_segment(nx, ny, -0.28, -0.20, 0.28, -0.20) - 0.045;
-                    let line2 = sd_segment(nx, ny, -0.28, 0.04, 0.28, 0.04) - 0.045;
-                    let line3 = sd_segment(nx, ny, -0.28, 0.28, 0.12, 0.28) - 0.045;
-                    let stroke = outer.abs() - 0.055;
-                    let d = stroke.min(line1).min(line2).min(line3);
-                    let mask = ((aa_px - d) / (2.0 * aa_px)).clamp(0.0, 1.0);
-                    premul_pixel(1.0, 1.0, 1.0, mask)
-                }
-                SpriteKind::GlyphNotification => {
-                    let dome = ((nx).powi(2) + (ny + 0.10).powi(2)).sqrt() - 0.34;
-                    let body = sd_rounded_box(nx, ny - 0.04, 0.36, 0.28, 0.06);
-                    let brim = sd_segment(nx, ny, -0.46, 0.32, 0.46, 0.32) - 0.065;
-                    let clapper = ((nx).powi(2) + (ny - 0.46).powi(2)).sqrt() - 0.11;
-                    let d = dome.min(body).min(brim).min(clapper);
-                    let mask = ((aa_px - d) / (2.0 * aa_px)).clamp(0.0, 1.0);
-                    premul_pixel(1.0, 1.0, 1.0, mask)
-                }
-                SpriteKind::GlyphMapPin => {
-                    let head = ((nx).powi(2) + (ny + 0.18).powi(2)).sqrt() - 0.36;
-                    let hole = (((nx).powi(2) + (ny + 0.18).powi(2)).sqrt() - 0.13).max(0.0);
-                    let tip = sd_segment(nx, ny, 0.0, 0.02, 0.0, 0.56) - 0.12;
-                    let shape = head.min(tip);
-                    let d = if hole == 0.0 { 0.05 } else { shape };
-                    let mask = ((aa_px - d) / (2.0 * aa_px)).clamp(0.0, 1.0);
-                    premul_pixel(1.0, 1.0, 1.0, mask)
-                }
+                _ => app_icon_pixel(kind, nx, ny, aa_px),
             };
             let idx = ((y * size + x) * 4) as usize;
             out[idx..idx + 4].copy_from_slice(&px);
@@ -512,13 +561,15 @@ pub mod gpu_services {
         D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
     };
     use windows::Win32::Graphics::Direct2D::{
-        CLSID_D2D1GaussianBlur, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1,
-        D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
-        D2D1_COLOR_SPACE_SRGB, D2D1_EXTEND_MODE_CLAMP, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
-        D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
-        D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PROPERTY_TYPE_FLOAT, D2D1_ROUNDED_RECT,
-        ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Effect, ID2D1Factory1, ID2D1Image, ID2D1Layer,
-        ID2D1LinearGradientBrush, ID2D1SolidColorBrush,
+        CLSID_D2D1GaussianBlur, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
+        D2D1_BITMAP_PROPERTIES1, D2D1_BUFFER_PRECISION_8BPC_UNORM,
+        D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED, D2D1_COLOR_SPACE_SRGB,
+        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_EXTEND_MODE_CLAMP,
+        D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_INTERPOLATION_MODE_LINEAR,
+        D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+        D2D1_PROPERTY_TYPE_FLOAT, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+        ID2D1Bitmap1, ID2D1Brush, ID2D1DeviceContext, ID2D1Effect, ID2D1Factory1, ID2D1Image,
+        ID2D1Layer, ID2D1LinearGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush,
     };
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_GENERATE_MIPS,
@@ -528,6 +579,47 @@ pub mod gpu_services {
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
     use windows::core::Interface;
     use windows_numerics::Vector2;
+
+    pub(crate) fn rgba(rgb: u32, a: f32) -> D2D1_COLOR_F {
+        let channel = |n: u32| ((rgb >> n) & 255) as f32 / 255.0;
+        D2D1_COLOR_F {
+            r: channel(16),
+            g: channel(8),
+            b: channel(0),
+            a,
+        }
+    }
+
+    pub(crate) fn linear<const N: usize>(
+        rt: &ID2D1RenderTarget,
+        start: (f32, f32),
+        end: (f32, f32),
+        colors: [(f32, u32, f32); N],
+    ) -> windows::core::Result<ID2D1LinearGradientBrush> {
+        let stops = colors.map(|(position, rgb, a)| D2D1_GRADIENT_STOP {
+            position,
+            color: rgba(rgb, a),
+        });
+        // SAFETY: Stop values are copied by the render target on its owning thread.
+        unsafe {
+            let collection = rt.CreateGradientStopCollection(
+                &stops,
+                windows::Win32::Graphics::Direct2D::D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )?;
+            rt.CreateLinearGradientBrush(
+                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: Vector2 {
+                        X: start.0,
+                        Y: start.1,
+                    },
+                    endPoint: Vector2 { X: end.0, Y: end.1 },
+                },
+                None,
+                &collection,
+            )
+        }
+    }
 
     /// Cached GPU texture entry paired with estimated VRAM byte allocation.
     pub struct GpuBitmapEntry {
@@ -671,6 +763,97 @@ pub mod gpu_services {
             self.cache.get(key)
         }
 
+        /// Returns a cached blurred text-glow bitmap or bakes it via `D2D1GaussianBlur` BEFORE
+        /// the caller's main `BeginDraw` block (leaves `d2d_dc` target unbound cleanly on miss).
+        #[allow(clippy::too_many_arguments)]
+        pub fn get_or_bake_text_glow(
+            &mut self,
+            d2d_dc: &ID2D1DeviceContext,
+            key: WordGlowKey,
+            layout: &crate::typography::dwrite_engine::CachedTextLayout,
+            glow_color: D2D1_COLOR_F,
+            blur_std_dev: f32,
+            pad_dip: f32,
+            dpi: f32,
+        ) -> Option<(ID2D1Bitmap1, bool)> {
+            if let Some(hit) = self.cache.get(&key) {
+                return Some((hit.bitmap.clone(), false));
+            }
+            let bytes = checked_bgra_byte_len(key.width_px, key.height_px)?;
+            if !self.cache.can_accept(bytes) {
+                return None;
+            }
+            let src_bmp = bake_d2d_target_bitmap(d2d_dc, key.width_px, key.height_px, dpi, |dc| {
+                // SAFETY: Valid active offscreen BeginDraw block inside bake helper.
+                unsafe {
+                    if let Ok(brush) = dc.CreateSolidColorBrush(&glow_color, None)
+                        && let Ok(rt) = dc.cast::<ID2D1RenderTarget>()
+                        && let Ok(base_brush) = brush.cast::<ID2D1Brush>()
+                    {
+                        layout.draw_isolated(
+                            &rt,
+                            (pad_dip - layout.overall_bounds.left, pad_dip),
+                            &base_brush,
+                            &[],
+                        );
+                    }
+                }
+            })?;
+
+            let blur_opt = if blur_std_dev > 0.25 {
+                // SAFETY: Valid COM D2D1DeviceContext on dedicated overlay thread.
+                unsafe { d2d_dc.CreateEffect(&CLSID_D2D1GaussianBlur).ok() }
+            } else {
+                None
+            };
+            let final_bmp = if let Some(blur) = blur_opt
+                && let Some(blurred) =
+                    bake_d2d_target_bitmap(d2d_dc, key.width_px, key.height_px, dpi, |dc| {
+                        // SAFETY: Runs D2D1 Gaussian blur from `src_bmp` onto offscreen target.
+                        unsafe {
+                            let src_img: ID2D1Image = src_bmp.cast().unwrap();
+                            blur.SetInput(0, &src_img, false);
+                            let dev = blur_std_dev.clamp(0.5, 24.0);
+                            let _ = blur.SetValue(
+                                D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
+                                D2D1_PROPERTY_TYPE_FLOAT,
+                                &dev.to_le_bytes(),
+                            );
+                            if let Ok(out_img) = blur.GetOutput() {
+                                dc.DrawImage(
+                                    &out_img,
+                                    None,
+                                    None,
+                                    D2D1_INTERPOLATION_MODE_LINEAR,
+                                    D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                                );
+                            } else {
+                                let _ = D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
+                            }
+                        }
+                    }) {
+                blurred
+            } else {
+                src_bmp
+            };
+
+            let ret = final_bmp.clone();
+            let outcome = self.cache.insert(
+                key.clone(),
+                GpuBitmapEntry {
+                    bitmap: final_bmp,
+                    width_px: key.width_px,
+                    height_px: key.height_px,
+                },
+                bytes,
+            );
+            matches!(
+                outcome,
+                CacheInsertOutcome::Inserted { .. } | CacheInsertOutcome::Replaced { .. }
+            )
+            .then_some((ret, true))
+        }
+
         /// Allocates and caches a premultiplied D2D glow bitmap without GPU readback,
         /// rejecting entries exceeding the cache byte cap BEFORE allocation.
         pub fn insert_solid_glow_bitmap(
@@ -757,6 +940,43 @@ pub mod gpu_services {
 
         pub fn get(&mut self, key: &SettledCardKey) -> Option<&GpuBitmapEntry> {
             self.cache.get(key)
+        }
+
+        /// Returns cached settled card surface or bakes custom card content BEFORE caller `BeginDraw`.
+        /// Caller must rebind its primary swapchain target if `.1 == true`.
+        pub fn get_or_bake_custom<F>(
+            &mut self,
+            d2d_dc: &ID2D1DeviceContext,
+            key: SettledCardKey,
+            dpi: f32,
+            paint_fn: F,
+        ) -> Option<(ID2D1Bitmap1, bool)>
+        where
+            F: FnOnce(&ID2D1DeviceContext),
+        {
+            if let Some(hit) = self.cache.get(&key) {
+                return Some((hit.bitmap.clone(), false));
+            }
+            let bytes = checked_bgra_byte_len(key.width_px, key.height_px)?;
+            if !self.cache.can_accept(bytes) {
+                return None;
+            }
+            let bmp = bake_d2d_target_bitmap(d2d_dc, key.width_px, key.height_px, dpi, paint_fn)?;
+            let ret = bmp.clone();
+            let outcome = self.cache.insert(
+                key.clone(),
+                GpuBitmapEntry {
+                    bitmap: bmp,
+                    width_px: key.width_px,
+                    height_px: key.height_px,
+                },
+                bytes,
+            );
+            matches!(
+                outcome,
+                CacheInsertOutcome::Inserted { .. } | CacheInsertOutcome::Replaced { .. }
+            )
+            .then_some((ret, true))
         }
 
         pub fn insert_card_bitmap(
@@ -1222,6 +1442,68 @@ pub mod gpu_services {
         pub fn previous_bitmap(&self) -> Option<&ID2D1Bitmap1> {
             self.previous_bmp.as_ref()
         }
+
+        pub fn palette_colors(&self) -> ([f32; 4], [f32; 4]) {
+            (self.meta.hot_rgba, self.meta.deep_rgba)
+        }
+    }
+
+    /// Bakes content onto an offscreen premultiplied BGRA `ID2D1Bitmap1` BEFORE main `BeginDraw()`.
+    /// Leaves `d2d_dc` target unbound cleanly so caller rebinds its swapchain backbuffer.
+    pub fn bake_d2d_target_bitmap<F>(
+        d2d_dc: &ID2D1DeviceContext,
+        width_px: u32,
+        height_px: u32,
+        dpi: f32,
+        paint_fn: F,
+    ) -> Option<ID2D1Bitmap1>
+    where
+        F: FnOnce(&ID2D1DeviceContext),
+    {
+        if width_px == 0 || height_px == 0 {
+            return None;
+        }
+        let _ = checked_bgra_byte_len(width_px, height_px)?;
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: dpi,
+            dpiY: dpi,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+            ..Default::default()
+        };
+        // SAFETY: Valid D2D1DeviceContext outside any active BeginDraw block on owning thread.
+        unsafe {
+            let bmp = d2d_dc
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: width_px,
+                        height: height_px,
+                    },
+                    None,
+                    0,
+                    &props,
+                )
+                .ok()?;
+            let img: ID2D1Image = bmp.cast().ok()?;
+            d2d_dc.SetTarget(&img);
+            d2d_dc.SetDpi(dpi, dpi);
+            d2d_dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            d2d_dc.BeginDraw();
+            d2d_dc.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+            paint_fn(d2d_dc);
+            let res = d2d_dc.EndDraw(None, None);
+            d2d_dc.SetTarget(None);
+            res.ok()?;
+            Some(bmp)
+        }
     }
 
     fn create_d2d_bitmap_from_premul_bgra(
@@ -1415,6 +1697,23 @@ pub mod gpu_services {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_icons_have_clear_corners_and_distinct_full_color_faces() {
+        let mut faces = std::collections::HashSet::new();
+        for kind in [
+            SpriteKind::AppMessages,
+            SpriteKind::AppMusic,
+            SpriteKind::AppMail,
+            SpriteKind::AppMaps,
+            SpriteKind::AppNotes,
+        ] {
+            let pixels = generate_procedural_sprite(kind);
+            assert_eq!(pixels[3], 0);
+            assert_eq!(pixels[4 * (48 * 96 + 48) + 3], 255);
+            assert!(faces.insert(pixels[4 * (8 * 96 + 48)..4 * (8 * 96 + 49)].to_vec()));
+        }
+    }
 
     #[test]
     fn procedural_sprites_have_valid_dimensions_and_premultiplied_alpha() {

@@ -111,10 +111,7 @@ bool Window::Initialize(HINSTANCE hInstance, ResizeCallback onResize, bool start
     // 6. Display the Window (only if startVisible is true)
     if (startVisible)
     {
-        if (!RegisterHotKey(m_hwnd, HOTKEY_ID_ESC, MOD_NOREPEAT, VK_ESCAPE))
-        {
-            std::cerr << "[Halo] Warning: Could not register ESC hotkey. Trying fallback hotkey.\n";
-        }
+        SetEscapeHotkeyActive(true);
         ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
         UpdateWindow(m_hwnd);
     }
@@ -127,12 +124,33 @@ bool Window::Initialize(HINSTANCE hInstance, ResizeCallback onResize, bool start
     return true;
 }
 
+void Window::SetEscapeHotkeyActive(bool active) noexcept
+{
+    if (!m_hwnd) return;
+    if (active && !m_escHotkeyRegistered)
+    {
+        if (RegisterHotKey(m_hwnd, HOTKEY_ID_ESC, MOD_NOREPEAT, VK_ESCAPE))
+        {
+            m_escHotkeyRegistered = true;
+        }
+    }
+    else if (!active && m_escHotkeyRegistered)
+    {
+        UnregisterHotKey(m_hwnd, HOTKEY_ID_ESC);
+        m_escHotkeyRegistered = false;
+    }
+}
+
 void Window::Show()
 {
     if (m_hwnd)
     {
         ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
-        RegisterHotKey(m_hwnd, HOTKEY_ID_ESC, MOD_NOREPEAT, VK_ESCAPE);
+        SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if (!m_escHotkeyManagedByApp)
+        {
+            SetEscapeHotkeyActive(true);
+        }
     }
 }
 
@@ -140,7 +158,10 @@ void Window::Hide()
 {
     if (m_hwnd)
     {
-        UnregisterHotKey(m_hwnd, HOTKEY_ID_ESC);
+        if (!m_escHotkeyManagedByApp)
+        {
+            SetEscapeHotkeyActive(false);
+        }
         ShowWindow(m_hwnd, SW_HIDE);
     }
 }
@@ -166,7 +187,7 @@ void Window::Shutdown()
 {
     if (m_hwnd)
     {
-        UnregisterHotKey(m_hwnd, HOTKEY_ID_ESC);
+        SetEscapeHotkeyActive(false);
         UnregisterHotKey(m_hwnd, HOTKEY_ID_CTRL_SHIFT_Q);
         DestroyWindow(m_hwnd);
         m_hwnd = nullptr;

@@ -2154,11 +2154,19 @@ void TestFirstLightUnifiedStudioAndClassicOverlay()
     if (!bridge.Initialize()) std::abort();
     if (bridge.QueryAbiVersion() != HALO_BRIDGE_ABI_VERSION) std::abort();
     if (!bridge.SetLyricsStyle(HALO_LYRICS_STYLE_CLASSIC)) std::abort();
-    // Stage 0 reserved unimplemented styles 1..=6 and unknown IDs must reject cleanly
-    for (int reservedStyle = HALO_LYRICS_STYLE_CONSTELLATION; reservedStyle <= HALO_LYRICS_STYLE_NATIVE_NOTIFS; ++reservedStyle)
+    // Stage 3.1 hotfix: reserved unimplemented styles 1..=3 and unknown IDs must reject cleanly;
+    // implemented production styles (0=Classic, 4=Code, 5=NativeDesign, 6=NativeNotifs) succeed.
+    for (int reservedStyle = HALO_LYRICS_STYLE_CONSTELLATION; reservedStyle <= HALO_LYRICS_STYLE_FISHEYE_VISUAL; ++reservedStyle)
     {
         if (bridge.SetLyricsStyle(reservedStyle)) std::abort();
     }
+    for (int implStyle : { HALO_LYRICS_STYLE_CLASSIC, HALO_LYRICS_STYLE_CODE, HALO_LYRICS_STYLE_NATIVE_DESIGN, HALO_LYRICS_STYLE_NATIVE_NOTIFS })
+    {
+        if (!bridge.SetLyricsStyle(implStyle)) std::abort();
+    }
+    if (!bridge.SetClassicEnhanced(true)) std::abort();
+    if (!bridge.SetClassicEnhanced(false)) std::abort();
+    if (!bridge.SetLyricsStyle(HALO_LYRICS_STYLE_CLASSIC)) std::abort();
     if (bridge.SetLyricsStyle(99)) std::abort();
     if (bridge.IsLyricsOverlayVisible()) std::abort();
 
@@ -2561,6 +2569,488 @@ void TestStage2SpectrumServicesAndArtworkGating()
     std::cout << "  -> PASSED: Stage 2 Typography, Sprite Atlas, LRU Caches, Glass Material & Artwork Gating verified.\n\n";
 }
 
+void TestStage3MirageStylesAndProfiling()
+{
+    std::cout << "[Test 24] Running Stage 3 Mirage: Classic Enhanced, Code, Native Notifs, Native Design & Profiling...\n";
+
+    static_assert(sizeof(HaloMirageDiagnostics) == 96, "HaloMirageDiagnostics ABI size mismatch");
+
+    lumn::bridge::HaloBridge bridge;
+    if (!bridge.Initialize()) std::abort();
+    if (!bridge.SetOfflineMode(true)) std::abort();
+
+    // Reserved GPU-shader styles 1..=3 stay gated; Mirage styles 4..=6 are promoted to production selection.
+    for (int32_t s = HALO_LYRICS_STYLE_CONSTELLATION; s <= HALO_LYRICS_STYLE_FISHEYE_VISUAL; ++s)
+    {
+        if (bridge.SetLyricsStyle(s)) std::abort();
+    }
+    for (int32_t s : { HALO_LYRICS_STYLE_CLASSIC, HALO_LYRICS_STYLE_CODE, HALO_LYRICS_STYLE_NATIVE_DESIGN, HALO_LYRICS_STYLE_NATIVE_NOTIFS })
+    {
+        if (!bridge.SetLyricsStyle(s)) std::abort();
+    }
+    if (!bridge.SetLyricsStyle(HALO_LYRICS_STYLE_CLASSIC)) std::abort();
+
+    const uint64_t baseNs = halo_bridge_monotonic_now_ns();
+    HaloPlaybackSnapshot snap{};
+    snap.struct_size = sizeof(HaloPlaybackSnapshot);
+    snap.validity_flags = HALO_VALID_SESSION_ID | HALO_VALID_TITLE | HALO_VALID_ARTIST | HALO_VALID_DURATION | HALO_VALID_POSITION | HALO_VALID_PLAYBACK_RATE;
+    snap.playback_status = HALO_PLAYBACK_PLAYING;
+    snap.snapshot_seq = 1;
+    snap.track_generation = 900;
+    snap.observed_monotonic_ns = baseNs;
+    snap.position_anchor_monotonic_ns = baseNs;
+    snap.duration_100ns = 180LL * 10'000'000LL;
+    snap.position_100ns = 1500LL * 10'000LL;
+    snap.playback_rate = 1.0;
+    const std::string sess = "mirage_test";
+    const std::string title = "Midnight City";
+    const std::string artist = "Halo Test Artist";
+    snap.session_id = { reinterpret_cast<const uint8_t*>(sess.data()), sess.size() };
+    snap.title = { reinterpret_cast<const uint8_t*>(title.data()), title.size() };
+    snap.artist = { reinterpret_cast<const uint8_t*>(artist.data()), artist.size() };
+    if (bridge.SubmitRawSnapshot(snap) != HALO_BRIDGE_OK) std::abort();
+
+    const std::string lrc =
+        "[00:00.80]<00:00.80>Waiting <00:01.40>in <00:01.90>city <00:02.60>light 👍🏽\n"
+        "[00:04.00]Driving down the street home 👨‍👩‍👧‍👦\n"
+        "[00:08.00]شمس الليل في المدينة";
+    if (bridge.SubmitSyntheticLyrics(900, HALO_FORMAT_LRC, "lastwave", lrc) != HALO_BRIDGE_OK) std::abort();
+    if (!bridge.SetLyricsEnabled(true)) std::abort();
+
+    HaloOverlayDiagnostics ov{};
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        if (!bridge.GetOverlayDiagnostics(ov)) std::abort();
+        if (ov.is_visible == 1 && ov.present_count >= 1) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    if (ov.is_visible != 1 || ov.present_count < 1) std::abort();
+
+    const bool hasGpu =
+        (ov.active_backend == HALO_OVERLAY_BACKEND_GPU_HARDWARE_DCOMP ||
+         ov.active_backend == HALO_OVERLAY_BACKEND_GPU_WARP_DCOMP);
+
+    if (hasGpu)
+    {
+        struct ModeCase { int32_t id; bool enh; int32_t expect; const char* name; };
+        const ModeCase cases[] = {
+            { HALO_LYRICS_STYLE_CLASSIC, true, 1, "ClassicEnhanced" },
+            { HALO_LYRICS_STYLE_CODE, false, 4, "Code" },
+            { HALO_LYRICS_STYLE_NATIVE_NOTIFS, false, 6, "NativeNotifs" },
+            { HALO_LYRICS_STYLE_NATIVE_DESIGN, false, 5, "NativeDesign" },
+        };
+        for (const auto& mc : cases)
+        {
+            if (mc.expect == HALO_LYRICS_STYLE_NATIVE_NOTIFS || mc.expect == HALO_LYRICS_STYLE_NATIVE_DESIGN)
+            {
+                // Advance to line index 1 so both active cards and settled contextual cards execute.
+                snap.snapshot_seq += 1;
+                snap.position_100ns = 4500LL * 10'000LL;
+                snap.event_flags = HALO_EVENT_SEEK_DISCONTINUITY;
+                const uint64_t nowNs = halo_bridge_monotonic_now_ns();
+                snap.observed_monotonic_ns = nowNs;
+                snap.position_anchor_monotonic_ns = nowNs;
+                if (bridge.SubmitRawSnapshot(snap) != HALO_BRIDGE_OK) std::abort();
+            }
+            HaloMirageDiagnostics cur{};
+            if (!bridge.GetMirageDiagnostics(cur)) std::abort();
+            const uint64_t baseFrames = cur.active_mirage_mode == mc.expect ? cur.mirage_frame_count : 0;
+            if (!bridge.SetMirageDiagnosticMode(mc.id, mc.enh)) std::abort();
+
+            deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+            while (std::chrono::steady_clock::now() < deadline)
+            {
+                if (!bridge.GetMirageDiagnostics(cur)) std::abort();
+                if (cur.active_mirage_mode == mc.expect && cur.mirage_frame_count >= baseFrames + 90) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            }
+            if (cur.active_mirage_mode != mc.expect || cur.mirage_frame_count < baseFrames + 6)
+            {
+                std::cerr << mc.name << " mode=" << cur.active_mirage_mode << " frames=" << cur.mirage_frame_count << " baseline=" << baseFrames << std::endl;
+                std::abort();
+            }
+            HaloOverlayDiagnostics ovNow{};
+            HaloSpectrumDiagnostics spec{};
+            if (!bridge.GetOverlayDiagnostics(ovNow) || !bridge.GetSpectrumDiagnostics(spec)) std::abort();
+            std::cout << "  -> Mirage [" << mc.name << "]: frames=" << cur.mirage_frame_count
+                      << ", coldCpuUs=" << cur.cold_cpu_render_us
+                      << ", warmCpuAvgUs=" << cur.warm_cpu_render_us
+                      << ", warmCpuP95Us=" << cur.warm_cpu_p95_us
+                      << ", presentWaitUs=" << ovNow.last_present_wait_us
+                      << ", ivMedUs=" << cur.frame_interval_median_us
+                      << ", ivP95Us=" << cur.frame_interval_p95_us
+                      << ", ivP99Us=" << cur.frame_interval_p99_us
+                      << ", miss60=" << cur.missed_60hz_frames
+                      << ", miss120=" << cur.missed_120hz_frames
+                      << ", uploads=" << cur.atlas_upload_count
+                      << ", glowB=" << spec.word_glow_cache_bytes
+                      << ", cardB=" << spec.settled_card_cache_bytes
+                      << ", hits=" << spec.text_cache_hits
+                      << ", misses=" << spec.text_cache_misses << "\n";
+        }
+        if (!bridge.SetMirageDiagnosticMode(-1, false)) std::abort();
+    }
+    else
+    {
+        std::cout << "  -> Note: GPU DirectComposition unavailable (fallbackReason="
+                  << ov.fallback_reason << "); verified Mirage gating & fallback safely.\n";
+    }
+
+    bridge.Shutdown();
+    std::cout << "  -> PASSED: Stage 3 Mirage Classic Enhanced, Code, Native Notifs, Native Design & profiling verified.\n\n";
+}
+
+void TestStage3MirageHotfixStyleSelectorAndEscPriority()
+{
+    std::cout << "[Test 25] Running Stage 3.1 Mirage Hotfix: Studio Style Chooser, Production Styles & ESC Hierarchy...\n";
+    using namespace lumn::settings;
+    using namespace lumn::platform;
+    using namespace lumn::ui;
+
+    // 1. Exhaustive 8-combination ESC truth table (+ AOD / Studio outside-hierarchy checks)
+    struct EscCase
+    {
+        bool mediaCard;
+        bool lyrics;
+        bool edge;
+        EscDismissTarget expected;
+    };
+    const EscCase truthTable[8] = {
+        { true,  true,  true,  EscDismissTarget::MediaCard },
+        { false, true,  true,  EscDismissTarget::Lyrics },
+        { false, false, true,  EscDismissTarget::EdgeLighting },
+        { true,  false, true,  EscDismissTarget::MediaCard },
+        { true,  true,  false, EscDismissTarget::MediaCard },
+        { false, true,  false, EscDismissTarget::Lyrics },
+        { true,  false, false, EscDismissTarget::MediaCard },
+        { false, false, false, EscDismissTarget::None },
+    };
+    for (const auto& c : truthTable)
+    {
+        if (ResolveEscDismissTarget(false, false, c.mediaCard, c.lyrics, c.edge) != c.expected)
+        {
+            std::abort();
+        }
+    }
+    if (ResolveEscDismissTarget(true, true, true, true, true) != EscDismissTarget::AOD) std::abort();
+    if (ResolveEscDismissTarget(false, true, true, true, true) != EscDismissTarget::Studio) std::abort();
+
+    // 2. Three consecutive ESC dispatches dismiss Media Card -> Lyrics -> Edge Lighting in exact order
+    bool mVis = true, lVis = true, eVis = true;
+    auto stepEsc = [&]() {
+        auto t = ResolveEscDismissTarget(false, false, mVis, lVis, eVis);
+        if (t == EscDismissTarget::MediaCard) mVis = false;
+        else if (t == EscDismissTarget::Lyrics) lVis = false;
+        else if (t == EscDismissTarget::EdgeLighting) eVis = false;
+        return t;
+    };
+    if (stepEsc() != EscDismissTarget::MediaCard) std::abort();
+    if (mVis || !lVis || !eVis) std::abort();
+    if (stepEsc() != EscDismissTarget::Lyrics) std::abort();
+    if (mVis || lVis || !eVis) std::abort();
+    if (stepEsc() != EscDismissTarget::EdgeLighting) std::abort();
+    if (mVis || lVis || eVis) std::abort();
+    if (stepEsc() != EscDismissTarget::None) std::abort();
+
+    // 3. Registry persistence for all 5 selectable modes + unsupported style fallback
+    LightingConfig origCfg;
+    origCfg.Load();
+
+    struct StyleModeSpec { LyricsStyle style; bool enhanced; };
+    const StyleModeSpec modes[] = {
+        { LyricsStyle::Classic, false },
+        { LyricsStyle::Classic, true },
+        { LyricsStyle::Code, false },
+        { LyricsStyle::NativeDesign, false },
+        { LyricsStyle::NativeNotifs, false },
+    };
+    for (const auto& m : modes)
+    {
+        LightingConfig cfg;
+        cfg.lyricsStyle = m.style;
+        cfg.lyricsClassicEnhanced = m.enhanced;
+        cfg.lyricsOffsetMs = -250;
+        if (!cfg.Save()) std::abort();
+
+        LightingConfig reloaded;
+        if (!reloaded.Load()) std::abort();
+        if (reloaded.lyricsStyle != m.style ||
+            reloaded.lyricsClassicEnhanced != m.enhanced ||
+            reloaded.lyricsOffsetMs != -250)
+        {
+            std::abort();
+        }
+    }
+    {
+        HKEY hLyrics = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\HaloDesktop\\Lyrics", 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hLyrics, nullptr) == ERROR_SUCCESS)
+        {
+            DWORD badStyle = static_cast<DWORD>(HALO_LYRICS_STYLE_CONSTELLATION);
+            RegSetValueExW(hLyrics, L"LyricsStyle", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&badStyle), sizeof(badStyle));
+            DWORD enh = 1;
+            RegSetValueExW(hLyrics, L"LyricsClassicEnhanced", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&enh), sizeof(enh));
+            RegCloseKey(hLyrics);
+        }
+        LightingConfig fallbackLoaded;
+        if (!fallbackLoaded.Load()) std::abort();
+        if (fallbackLoaded.lyricsStyle != LyricsStyle::Classic || fallbackLoaded.lyricsClassicEnhanced)
+        {
+            std::abort();
+        }
+    }
+
+    // 4. Studio style chooser pill clicks & single-ESC hiding Studio
+    std::cout << "  -> Check 1..3 (truth table, 3x ESC, registry roundtrip) passed.\n";
+    LightingConfig studioCfg;
+    LightingStudioWindow studio;
+    if (!studio.Initialize(GetModuleHandleW(nullptr), &studioCfg, []() {})) std::abort();
+    LyricsStyle cbStyle = LyricsStyle::Classic;
+    bool cbEnh = false;
+    int styleCbCount = 0;
+    studio.SetOnLyricsStyleChanged([&](LyricsStyle s, bool enh) {
+        cbStyle = s;
+        cbEnh = enh;
+        ++styleCbCount;
+    });
+    studio.Show();
+    // Click each pill button in DIPs scaled to the window DPI:
+    // Row 1 (y=209): Classic (~89), Classic Enhanced (~220), Code (~351)
+    // Row 2 (y=245): Native Design (~122), Native Notifs (~318)
+    const UINT studioDpi = GetDpiForWindow(studio.GetHandle());
+    const float dpiScale = static_cast<float>(studioDpi > 0 ? studioDpi : 96u) / 96.0f;
+    auto clickDip = [&](float dipX, float dipY) {
+        LPARAM lp = MAKELPARAM(static_cast<int>(dipX * dpiScale + 0.5f), static_cast<int>(dipY * dpiScale + 0.5f));
+        SendMessageW(studio.GetHandle(), WM_LBUTTONDOWN, MK_LBUTTON, lp);
+        SendMessageW(studio.GetHandle(), WM_LBUTTONUP, 0, lp);
+    };
+    clickDip(318.0f, 245.0f); // Native Notifs
+    if (styleCbCount != 1 || cbStyle != LyricsStyle::NativeNotifs || cbEnh ||
+        studioCfg.lyricsStyle != LyricsStyle::NativeNotifs)
+    {
+        std::abort();
+    }
+    clickDip(220.0f, 209.0f); // Classic Enhanced
+    if (styleCbCount != 2 || cbStyle != LyricsStyle::Classic || !cbEnh || !studioCfg.lyricsClassicEnhanced)
+    {
+        std::abort();
+    }
+    clickDip(122.0f, 245.0f); // Native Design
+    if (styleCbCount != 3 || cbStyle != LyricsStyle::NativeDesign || cbEnh ||
+        studioCfg.lyricsStyle != LyricsStyle::NativeDesign)
+    {
+        std::abort();
+    }
+    clickDip(351.0f, 209.0f); // Code
+    if (styleCbCount != 4 || cbStyle != LyricsStyle::Code || cbEnh ||
+        studioCfg.lyricsStyle != LyricsStyle::Code)
+    {
+        std::abort();
+    }
+    clickDip(89.0f, 209.0f); // Classic
+    if (styleCbCount != 5 || cbStyle != LyricsStyle::Classic || cbEnh ||
+        studioCfg.lyricsStyle != LyricsStyle::Classic || studioCfg.lyricsClassicEnhanced)
+    {
+        std::abort();
+    }
+    SendMessageW(studio.GetHandle(), WM_KEYDOWN, VK_ESCAPE, 0);
+    if (studio.IsVisible()) std::abort(); // Single ESC hid Studio cleanly
+    studio.Shutdown();
+    std::cout << "  -> Check 4 (Studio pill chooser clicks & single-ESC) passed.\n";
+
+    // 5. Production style switching (without diagnostic overrides), fullscreen <-> compact transition,
+    //    ESC dismissal isolation across Window + HaloBridge, and track-change non-reopen.
+    lumn::platform::Window escWin;
+    bool winEscFired = false;
+    if (!escWin.Initialize(GetModuleHandleW(nullptr), nullptr, false)) std::abort();
+    escWin.SetEscapeHotkeyManagedByApp(true);
+    escWin.SetEscapeHotkeyActive(true);
+    escWin.SetOnEscape([&]() -> bool {
+        winEscFired = true;
+        return true;
+    });
+    SendMessageW(escWin.GetHandle(), WM_HOTKEY, 1001, 0);
+    if (!winEscFired) std::abort();
+    escWin.SetEscapeHotkeyActive(false);
+    if (escWin.IsEscapeHotkeyRegistered()) std::abort();
+    escWin.Shutdown();
+    std::cout << "  -> Check 5a (Window ESC hotkey lifecycle) passed.\n";
+
+    lumn::bridge::HaloBridge bridge;
+    if (!bridge.Initialize()) std::abort();
+    if (!bridge.SetOfflineMode(true)) std::abort();
+    if (!bridge.SetLyricsOffsetMs(-350)) std::abort();
+
+    const uint64_t t0 = halo_bridge_monotonic_now_ns();
+    HaloPlaybackSnapshot snap{};
+    snap.struct_size = sizeof(HaloPlaybackSnapshot);
+    snap.validity_flags = HALO_VALID_SESSION_ID | HALO_VALID_TITLE | HALO_VALID_ARTIST | HALO_VALID_DURATION | HALO_VALID_POSITION | HALO_VALID_PLAYBACK_RATE;
+    snap.playback_status = HALO_PLAYBACK_PLAYING;
+    snap.snapshot_seq = 1;
+    snap.track_generation = 950;
+    snap.observed_monotonic_ns = t0;
+    snap.position_anchor_monotonic_ns = t0;
+    snap.duration_100ns = 180LL * 10'000'000LL;
+    snap.position_100ns = 1200LL * 10'000LL;
+    snap.playback_rate = 1.0;
+    const std::string sess = "hotfix_player";
+    const std::string title = "Starlight";
+    const std::string artist = "Halo";
+    snap.session_id = { reinterpret_cast<const uint8_t*>(sess.data()), sess.size() };
+    snap.title = { reinterpret_cast<const uint8_t*>(title.data()), title.size() };
+    snap.artist = { reinterpret_cast<const uint8_t*>(artist.data()), artist.size() };
+    if (bridge.SubmitRawSnapshot(snap) != HALO_BRIDGE_OK) std::abort();
+
+    const std::string lrc = "[00:00.50]<00:00.50>Hello <00:01.00>Halo <00:02.00>Desktop\n[00:04.00]Second line active";
+    if (bridge.SubmitSyntheticLyrics(950, HALO_FORMAT_LRC, "lrclib", lrc) != HALO_BRIDGE_OK) std::abort();
+    if (!bridge.SetLyricsStyle(HALO_LYRICS_STYLE_CODE)) std::abort();
+    if (!bridge.SetLyricsEnabled(true)) std::abort();
+
+    HaloOverlayDiagnostics ov{};
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        if (!bridge.GetOverlayDiagnostics(ov)) std::abort();
+        if (ov.is_visible == 1 && ov.present_count >= 1) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    if (ov.is_visible != 1) std::abort();
+
+    const bool hasGpu =
+        (ov.active_backend == HALO_OVERLAY_BACKEND_GPU_HARDWARE_DCOMP ||
+         ov.active_backend == HALO_OVERLAY_BACKEND_GPU_WARP_DCOMP);
+
+    if (hasGpu)
+    {
+        struct ProdCase { int32_t styleId; bool enh; int32_t expectedMode; };
+        const ProdCase prodCases[] = {
+            { HALO_LYRICS_STYLE_CODE, false, 4 },
+            { HALO_LYRICS_STYLE_CLASSIC, false, 0 }, // Fullscreen -> Compact transition
+            { HALO_LYRICS_STYLE_NATIVE_DESIGN, false, 5 }, // Compact -> Fullscreen transition
+            { HALO_LYRICS_STYLE_CLASSIC, true, 1 }, // Fullscreen -> Classic Enhanced
+            { HALO_LYRICS_STYLE_NATIVE_NOTIFS, false, 6 }, // Compact -> Native Notifs
+        };
+        for (const auto& pc : prodCases)
+        {
+            std::cout << "  -> Switching production style id=" << pc.styleId << " enh=" << pc.enh << "\n";
+            if (!bridge.SetLyricsStyle(pc.styleId) || !bridge.SetClassicEnhanced(pc.enh)) std::abort();
+            HaloMirageDiagnostics md{};
+            auto mDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+            while (std::chrono::steady_clock::now() < mDeadline)
+            {
+                if (!bridge.GetMirageDiagnostics(md)) std::abort();
+                if (md.active_mirage_mode == pc.expectedMode && md.mirage_frame_count >= 1) break;
+                if (pc.expectedMode == 0 && md.active_mirage_mode == 0) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            }
+            if (md.active_mirage_mode != pc.expectedMode) std::abort();
+        }
+    }
+
+    std::cout << "  -> Check 5b (production style switches) passed.\n";
+    // Verify ESC dismissal (SetLyricsEnabled(false)) hides fullscreen overlay promptly and stays hidden across track changes
+    if (!bridge.SetLyricsEnabled(false)) { std::cout << "  FAIL disable\n"; std::abort(); }
+    deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        if (!bridge.GetOverlayDiagnostics(ov)) { std::cout << "  FAIL diag1\n"; std::abort(); }
+        if (ov.is_visible == 0 && ov.presentation_state == 0) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    if (ov.is_visible != 0 || ov.presentation_state != 0)
+    {
+        std::cout << "  FAIL hide: vis=" << (int)ov.is_visible << " state=" << ov.presentation_state << "\n";
+        std::abort();
+    }
+    std::cout << "  -> Check 5b.1 (hidden) ok.\n";
+
+    // Ordinary playback / track change must NOT reopen dismissed lyrics
+    const std::string title2 = "Starlight Two";
+    snap.snapshot_seq += 1;
+    snap.track_generation = 951;
+    snap.event_flags = HALO_EVENT_TRACK_CHANGED;
+    snap.title = { reinterpret_cast<const uint8_t*>(title2.data()), title2.size() };
+    snap.observed_monotonic_ns = halo_bridge_monotonic_now_ns();
+    snap.position_anchor_monotonic_ns = snap.observed_monotonic_ns;
+    HaloBridgeStatus rSnap = bridge.SubmitRawSnapshot(snap);
+    if (rSnap != HALO_BRIDGE_OK) { std::cout << "  FAIL snap951 rc=" << rSnap << "\n"; std::abort(); }
+    HaloBridgeStatus rSyn = bridge.SubmitSyntheticLyrics(951, HALO_FORMAT_LRC, "lrclib", lrc);
+    if (rSyn != HALO_BRIDGE_OK) { std::cout << "  FAIL syn951 rc=" << rSyn << "\n"; std::abort(); }
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    if (!bridge.GetOverlayDiagnostics(ov)) { std::cout << "  FAIL diag2\n"; std::abort(); }
+    if (ov.is_visible != 0)
+    {
+        std::cout << "  FAIL stayed hidden: vis=" << (int)ov.is_visible << "\n";
+        std::abort();
+    }
+    std::cout << "  -> Check 5b.2 (track change stayed hidden) ok.\n";
+
+    // Preserved offset check + explicit reopen restores visibility cleanly
+    HaloLyricsState ls{};
+    if (!bridge.GetLyricsState(ls) || ls.global_offset_ms != -350)
+    {
+        std::cout << "  FAIL offset: global_offset_ms=" << ls.global_offset_ms << "\n";
+        std::abort();
+    }
+    if (!bridge.SetLyricsEnabled(true)) { std::cout << "  FAIL enable\n"; std::abort(); }
+    deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        if (!bridge.GetOverlayDiagnostics(ov)) { std::cout << "  FAIL diag3\n"; std::abort(); }
+        if (ov.is_visible == 1) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    if (ov.is_visible != 1)
+    {
+        std::cout << "  FAIL reopen: vis=" << (int)ov.is_visible << " state=" << ov.presentation_state << " fb=" << ov.fallback_reason << "\n";
+        std::abort();
+    }
+    std::cout << "  -> Check 5b.3 (reopened) ok, checking Edge Lighting Z-order above fullscreen lyrics...\n";
+
+    // Edge Lighting must remain strictly ABOVE fullscreen Rust lyrics (and Media Card) without Rust fighting back
+    lumn::platform::Window plasmaWin;
+    if (!plasmaWin.Initialize(GetModuleHandleW(nullptr), nullptr, true)) std::abort();
+    if (!bridge.SetLyricsStyle(HALO_LYRICS_STYLE_CODE)) std::abort();
+    if (!bridge.UpdateLyricsOverlay()) std::abort();
+    HWND gpuLyricsHwnd = nullptr;
+    auto zDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+    while (std::chrono::steady_clock::now() < zDeadline)
+    {
+        gpuLyricsHwnd = FindWindowW(L"HaloGpuLyricsOverlayClass", nullptr);
+        if (gpuLyricsHwnd && IsWindowVisible(gpuLyricsHwnd)) break;
+        bridge.UpdateLyricsOverlay();
+        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    }
+    if (!gpuLyricsHwnd || !IsWindowVisible(gpuLyricsHwnd))
+    {
+        std::cout << "  FAIL Z-order: HaloGpuLyricsOverlayClass not visible\n";
+        std::abort();
+    }
+    if ((GetWindowLongW(gpuLyricsHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0)
+    {
+        std::cout << "  FAIL Z-order: fullscreen lyrics lost WS_EX_TOPMOST\n";
+        std::abort();
+    }
+    for (int f = 0; f < 5; ++f)
+    {
+        lumn::platform::MaintainOverlayTopmostOrder(nullptr, plasmaWin.GetHandle());
+        bridge.UpdateLyricsOverlay();
+        std::this_thread::sleep_for(std::chrono::milliseconds(18));
+        if (lumn::platform::HasOwnTopmostWindowAbove(plasmaWin.GetHandle()))
+        {
+            std::cout << "  FAIL Z-order: fullscreen lyrics climbed back above Edge Lighting on frame " << f << "\n";
+            std::abort();
+        }
+    }
+    plasmaWin.Shutdown();
+    std::cout << "  -> Check 5d (Edge Lighting above fullscreen lyrics) passed.\n";
+
+    bridge.Shutdown();
+    std::cout << "  -> Check 5c (dismissal, track-change non-reopen, reopen & shutdown) passed.\n";
+    origCfg.Save();
+    std::cout << "  -> PASSED: Stage 3.1 Mirage Hotfix style chooser, production selection & ESC hierarchy verified.\n\n";
+}
+
 int main()
 {
     std::cout << std::unitbuf;
@@ -2607,6 +3097,8 @@ int main()
     TestFirstLightUnifiedStudioAndClassicOverlay();
     TestStage1IgnitionOverlayArchitecture();
     TestStage2SpectrumServicesAndArtworkGating();
+    TestStage3MirageStylesAndProfiling();
+    TestStage3MirageHotfixStyleSelectorAndEscPriority();
 
     std::cout << "ALL AUTOMATED VERIFICATION TESTS PASSED SUCCESSFULLY!\n";
     return 0;

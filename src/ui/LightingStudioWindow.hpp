@@ -54,13 +54,14 @@ public:
     void SetOnLyricsToggled(std::function<void(bool)> cb) { m_onLyricsToggled = std::move(cb); }
     void SetOnEdgeLightingToggled(std::function<void(bool)> cb) { m_onEdgeLightingToggled = std::move(cb); }
     void SetOnLyricsOffsetChanged(std::function<void(int)> cb) { m_onLyricsOffsetChanged = std::move(cb); }
-    void SetOnLyricsStyleChanged(std::function<void(settings::LyricsStyle)> cb) { m_onLyricsStyleChanged = std::move(cb); }
+    void SetOnLyricsStyleChanged(std::function<void(settings::LyricsStyle, bool)> cb) { m_onLyricsStyleChanged = std::move(cb); }
 
     // Helpers exposed cleanly for automated verification tests
     void AdjustLyricsOffsetMs(int deltaMs);
     void ResetLyricsOffsetMs();
     void ToggleLyricsEnabled();
     void ToggleEdgeLightingEnabled();
+    void SelectLyricsMode(settings::LyricsStyle style, bool classicEnhanced = false);
 
     HWND GetHandle() const noexcept { return m_hWnd; }
 
@@ -101,7 +102,7 @@ private:
     std::function<void(bool)> m_onLyricsToggled;
     std::function<void(bool)> m_onEdgeLightingToggled;
     std::function<void(int)> m_onLyricsOffsetChanged;
-    std::function<void(settings::LyricsStyle)> m_onLyricsStyleChanged;
+    std::function<void(settings::LyricsStyle, bool)> m_onLyricsStyleChanged;
     media::RimPalette m_artworkPalette;
     LyricsPanelState m_lyricsState;
     uint64_t m_uploadedArtworkGen = 0;

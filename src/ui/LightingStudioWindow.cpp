@@ -75,6 +75,87 @@ BOOL AdjustWindowRectDpi(LPRECT prc, DWORD dwStyle, BOOL bMenu, DWORD dwExStyle,
 
 namespace lumn::ui
 {
+namespace
+{
+struct LyricsStyleChoice
+{
+    settings::LyricsStyle style;
+    bool classicEnhanced;
+    const wchar_t* label;
+    const wchar_t* description;
+    const wchar_t* statusSubtitle;
+};
+
+constexpr LyricsStyleChoice kLyricsStyleChoices[] = {
+    { settings::LyricsStyle::Classic, false, L"Classic",
+      L"Discrete word highlight \u00B7 Zero animation", L"Classic lyrics display active" },
+    { settings::LyricsStyle::Classic, true, L"Classic Enhanced",
+      L"Progressive word glow \u00B7 Smooth reveal", L"Classic Enhanced display active" },
+    { settings::LyricsStyle::Code, false, L"Code",
+      L"Fullscreen IDE syntax \u00B7 Live cursor typing", L"Code fullscreen display active" },
+    { settings::LyricsStyle::NativeDesign, false, L"Native Design",
+      L"Fullscreen translucent glass lyric cards", L"Native Design fullscreen display active" },
+    { settings::LyricsStyle::NativeNotifs, false, L"Native Notifs",
+      L"Fullscreen lock-screen notification stack", L"Native Notifs fullscreen display active" },
+};
+
+const LyricsStyleChoice& FindActiveLyricsChoice(const settings::LightingConfig* cfg) noexcept
+{
+    if (cfg)
+    {
+        for (const auto& choice : kLyricsStyleChoices)
+        {
+            if (choice.style == cfg->lyricsStyle && choice.classicEnhanced == cfg->lyricsClassicEnhanced)
+            {
+                return choice;
+            }
+        }
+        for (const auto& choice : kLyricsStyleChoices)
+        {
+            if (choice.style == cfg->lyricsStyle)
+            {
+                return choice;
+            }
+        }
+    }
+    return kLyricsStyleChoices[0];
+}
+
+constexpr float STYLE_TRACK_X = 24.0f;
+constexpr float STYLE_TRACK_W = 392.0f;
+constexpr float STYLE_ROW_H   = 30.0f;
+constexpr float STYLE_ROW1_Y  = 194.0f;
+constexpr float STYLE_ROW2_Y  = 230.0f;
+constexpr float SYNC_BTN_Y    = 320.0f;
+constexpr float SYNC_BTN_H    = 36.0f;
+
+struct StyleRowSpec
+{
+    float y;
+    int count;
+    int startIdx;
+};
+
+constexpr StyleRowSpec kStyleRows[2] = {
+    { STYLE_ROW1_Y, 3, 0 },
+    { STYLE_ROW2_Y, 2, 3 },
+};
+
+int HitTestLyricsStyleChoice(float x, float y) noexcept
+{
+    if (x < STYLE_TRACK_X || x > STYLE_TRACK_X + STYLE_TRACK_W) return -1;
+    for (const auto& row : kStyleRows)
+    {
+        if (y >= row.y && y <= row.y + STYLE_ROW_H)
+        {
+            const float segW = STYLE_TRACK_W / static_cast<float>(row.count);
+            const int col = std::clamp(static_cast<int>((x - STYLE_TRACK_X) / segW), 0, row.count - 1);
+            return row.startIdx + col;
+        }
+    }
+    return -1;
+}
+} // namespace
 
 LightingStudioWindow::LightingStudioWindow() = default;
 
@@ -528,9 +609,10 @@ void LightingStudioWindow::RenderLyricsSection()
     m_brushSolid->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
     m_renderTarget->DrawText(L"Lyrics Studio", 13, m_tfHeader.Get(), D2D1::RectF(24.0f, 14.0f, 344.0f, 34.0f), m_brushSolid.Get());
 
+    const auto& activeChoice = FindActiveLyricsChoice(m_config);
     m_brushSolid->SetColor(D2D1::ColorF(0.55f, 0.55f, 0.60f, 1.0f));
     const wchar_t* lyricsSub = m_config->lyricsEnabled
-        ? L"Classic lyrics display active"
+        ? activeChoice.statusSubtitle
         : L"Lyrics overlay turned off";
     m_renderTarget->DrawText(lyricsSub, static_cast<UINT32>(wcslen(lyricsSub)), m_tfSubheader.Get(), D2D1::RectF(24.0f, 34.0f, 344.0f, 50.0f), m_brushSolid.Get());
 
@@ -619,80 +701,87 @@ void LightingStudioWindow::RenderLyricsSection()
         m_tfTrackMeta.Get(), D2D1::RectF(122.0f, 125.0f, 402.0f, 143.0f), m_brushSolid.Get()
     );
 
-    // Section B: Lyrics Animation Selector (Classic only for Phase 2C.0, extensible registry array)
+    // Section B: Lyrics Animation Style Chooser (2 pill rows matching studio segmented toggles)
     m_brushSolid->SetColor(D2D1::ColorF(0.58f, 0.60f, 0.68f, 1.0f));
     m_renderTarget->DrawText(L"LYRICS ANIMATION", 16, m_tfSmall.Get(), D2D1::RectF(24.0f, 174.0f, 320.0f, 192.0f), m_brushSolid.Get());
 
-    struct StyleOption
+    for (const auto& row : kStyleRows)
     {
-        settings::LyricsStyle style;
-        const wchar_t* label;
-    };
-    static constexpr StyleOption kStyleOptions[] = {
-        { settings::LyricsStyle::Classic, L"Classic" }
-    };
-
-    const float styleBtnW = 124.0f;
-    const float styleBtnH = 34.0f;
-    const float styleGap = 10.0f;
-    for (size_t i = 0; i < std::size(kStyleOptions); ++i)
-    {
-        float bx = 24.0f + static_cast<float>(i) * (styleBtnW + styleGap);
-        float by = 198.0f;
-        bool active = (m_config->lyricsStyle == kStyleOptions[i].style);
-        D2D1_ROUNDED_RECT styleRect = D2D1::RoundedRect(D2D1::RectF(bx, by, bx + styleBtnW, by + styleBtnH), 7.0f, 7.0f);
-
-        m_brushSolid->SetColor(active ? D2D1::ColorF(0.24f, 0.25f, 0.31f, 1.0f) : D2D1::ColorF(0.13f, 0.13f, 0.16f, 1.0f));
-        m_renderTarget->FillRoundedRectangle(&styleRect, m_brushSolid.Get());
-        m_brushSolid->SetColor(active ? D2D1::ColorF(0.35f, 0.62f, 0.95f, 0.70f) : D2D1::ColorF(0.20f, 0.21f, 0.26f, 1.0f));
-        m_renderTarget->DrawRoundedRectangle(&styleRect, m_brushSolid.Get(), 1.0f);
-
-        m_brushSolid->SetColor(active ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f) : D2D1::ColorF(0.65f, 0.67f, 0.74f, 1.0f));
-        m_renderTarget->DrawText(
-            kStyleOptions[i].label,
-            static_cast<UINT32>(wcslen(kStyleOptions[i].label)),
-            m_tfLabelCenter.Get(),
-            D2D1::RectF(bx, by + 8.0f, bx + styleBtnW, by + 26.0f),
-            m_brushSolid.Get()
+        D2D1_ROUNDED_RECT trackRect = D2D1::RoundedRect(
+            D2D1::RectF(STYLE_TRACK_X, row.y, STYLE_TRACK_X + STYLE_TRACK_W, row.y + STYLE_ROW_H),
+            7.0f, 7.0f
         );
+        m_brushSolid->SetColor(D2D1::ColorF(0.13f, 0.13f, 0.15f, 1.0f));
+        m_renderTarget->FillRoundedRectangle(&trackRect, m_brushSolid.Get());
+        m_brushSolid->SetColor(D2D1::ColorF(0.18f, 0.18f, 0.22f, 1.0f));
+        m_renderTarget->DrawRoundedRectangle(&trackRect, m_brushSolid.Get(), 1.0f);
+
+        const float innerW = (STYLE_TRACK_W - 4.0f) / static_cast<float>(row.count);
+        for (int col = 0; col < row.count; ++col)
+        {
+            const auto& choice = kLyricsStyleChoices[row.startIdx + col];
+            const float segL = STYLE_TRACK_X + 2.0f + static_cast<float>(col) * innerW;
+            const bool isSelected = (m_config->lyricsStyle == choice.style && m_config->lyricsClassicEnhanced == choice.classicEnhanced);
+            if (isSelected)
+            {
+                D2D1_ROUNDED_RECT activePill = D2D1::RoundedRect(
+                    D2D1::RectF(segL, row.y + 2.0f, segL + innerW, row.y + STYLE_ROW_H - 2.0f),
+                    6.0f, 6.0f
+                );
+                m_brushSolid->SetColor(D2D1::ColorF(0.24f, 0.25f, 0.30f, 1.0f));
+                m_renderTarget->FillRoundedRectangle(&activePill, m_brushSolid.Get());
+            }
+            m_brushSolid->SetColor(isSelected ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f) : D2D1::ColorF(0.55f, 0.55f, 0.60f, 1.0f));
+            m_renderTarget->DrawText(
+                choice.label,
+                static_cast<UINT32>(wcslen(choice.label)),
+                m_tfLabelCenter.Get(),
+                D2D1::RectF(segL, row.y + 6.0f, segL + innerW, row.y + STYLE_ROW_H - 6.0f),
+                m_brushSolid.Get()
+            );
+        }
     }
 
-    const wchar_t* classicSub = L"Discrete sync · Zero animation";
-    m_brushSolid->SetColor(D2D1::ColorF(0.45f, 0.47f, 0.55f, 1.0f));
-    m_renderTarget->DrawText(classicSub, static_cast<UINT32>(wcslen(classicSub)), m_tfSmall.Get(), D2D1::RectF(158.0f, 207.0f, 416.0f, 226.0f), m_brushSolid.Get());
+    // Concise active style description beneath the chooser
+    m_brushSolid->SetColor(D2D1::ColorF(0.50f, 0.53f, 0.61f, 1.0f));
+    m_renderTarget->DrawText(
+        activeChoice.description,
+        static_cast<UINT32>(wcslen(activeChoice.description)),
+        m_tfSmall.Get(),
+        D2D1::RectF(24.0f, 266.0f, 416.0f, 284.0f),
+        m_brushSolid.Get()
+    );
 
     // Section C: Timing Sync
     m_brushSolid->SetColor(D2D1::ColorF(0.58f, 0.60f, 0.68f, 1.0f));
-    m_renderTarget->DrawText(L"TIMING SYNC", 11, m_tfSmall.Get(), D2D1::RectF(24.0f, 260.0f, 280.0f, 278.0f), m_brushSolid.Get());
+    m_renderTarget->DrawText(L"TIMING SYNC", 11, m_tfSmall.Get(), D2D1::RectF(24.0f, 294.0f, 280.0f, 312.0f), m_brushSolid.Get());
 
     wchar_t offsetBuf[32] = {};
     double offsetSec = static_cast<double>(m_config->lyricsOffsetMs) / 1000.0;
     swprintf_s(offsetBuf, L"%+.2fs", offsetSec);
     m_brushSolid->SetColor(D2D1::ColorF(0.95f, 0.96f, 1.0f, 1.0f));
-    m_renderTarget->DrawText(offsetBuf, static_cast<UINT32>(wcslen(offsetBuf)), m_tfMono.Get(), D2D1::RectF(332.0f, 259.0f, 416.0f, 278.0f), m_brushSolid.Get());
+    m_renderTarget->DrawText(offsetBuf, static_cast<UINT32>(wcslen(offsetBuf)), m_tfMono.Get(), D2D1::RectF(332.0f, 293.0f, 416.0f, 312.0f), m_brushSolid.Get());
 
     static constexpr const wchar_t* kOffsetLabels[5] = { L"-0.5s", L"-0.1s", L"0.0s", L"+0.1s", L"+0.5s" };
     const float btnW = 72.0f;
     const float btnGap = 8.0f;
-    const float btnY = 286.0f;
-    const float btnH = 36.0f;
     for (int i = 0; i < 5; ++i)
     {
         float bx = 24.0f + static_cast<float>(i) * (btnW + btnGap);
         bool isReset = (i == 2);
-        D2D1_ROUNDED_RECT rBtn = D2D1::RoundedRect(D2D1::RectF(bx, btnY, bx + btnW, btnY + btnH), 7.0f, 7.0f);
+        D2D1_ROUNDED_RECT rBtn = D2D1::RoundedRect(D2D1::RectF(bx, SYNC_BTN_Y, bx + btnW, SYNC_BTN_Y + SYNC_BTN_H), 7.0f, 7.0f);
         m_brushSolid->SetColor(isReset ? D2D1::ColorF(0.18f, 0.19f, 0.24f, 1.0f) : D2D1::ColorF(0.14f, 0.15f, 0.19f, 1.0f));
         m_renderTarget->FillRoundedRectangle(&rBtn, m_brushSolid.Get());
         m_brushSolid->SetColor(D2D1::ColorF(0.24f, 0.25f, 0.30f, 1.0f));
         m_renderTarget->DrawRoundedRectangle(&rBtn, m_brushSolid.Get(), 1.0f);
 
         m_brushSolid->SetColor(D2D1::ColorF(0.92f, 0.94f, 0.98f, 1.0f));
-        m_renderTarget->DrawText(kOffsetLabels[i], static_cast<UINT32>(wcslen(kOffsetLabels[i])), m_tfLabelCenter.Get(), D2D1::RectF(bx, btnY + 9.0f, bx + btnW, btnY + 27.0f), m_brushSolid.Get());
+        m_renderTarget->DrawText(kOffsetLabels[i], static_cast<UINT32>(wcslen(kOffsetLabels[i])), m_tfLabelCenter.Get(), D2D1::RectF(bx, SYNC_BTN_Y + 9.0f, bx + btnW, SYNC_BTN_Y + 27.0f), m_brushSolid.Get());
     }
 
     const wchar_t* syncSub = L"Positive advances lyrics earlier · Negative delays lyrics";
     m_brushSolid->SetColor(D2D1::ColorF(0.45f, 0.47f, 0.55f, 1.0f));
-    m_renderTarget->DrawText(syncSub, static_cast<UINT32>(wcslen(syncSub)), m_tfSmall.Get(), D2D1::RectF(24.0f, 332.0f, 416.0f, 350.0f), m_brushSolid.Get());
+    m_renderTarget->DrawText(syncSub, static_cast<UINT32>(wcslen(syncSub)), m_tfSmall.Get(), D2D1::RectF(24.0f, 366.0f, 416.0f, 384.0f), m_brushSolid.Get());
 }
 
 void LightingStudioWindow::Render()
@@ -1599,17 +1688,19 @@ void LightingStudioWindow::ResetDefaults()
 {
     if (!m_config) return;
 
-    auto savedMediaCard     = m_config->mediaCard;
-    bool savedLyricsOn      = m_config->lyricsEnabled;
-    auto savedLyricsStyle   = m_config->lyricsStyle;
-    int  savedLyricsOffset  = m_config->lyricsOffsetMs;
-    bool prevEdgeOn         = m_config->edgeLightingEnabled;
+    auto savedMediaCard          = m_config->mediaCard;
+    bool savedLyricsOn           = m_config->lyricsEnabled;
+    auto savedLyricsStyle        = m_config->lyricsStyle;
+    bool savedLyricsClassicEnh   = m_config->lyricsClassicEnhanced;
+    int  savedLyricsOffset       = m_config->lyricsOffsetMs;
+    bool prevEdgeOn              = m_config->edgeLightingEnabled;
 
     *m_config = settings::LightingConfig();
-    m_config->mediaCard      = savedMediaCard;
-    m_config->lyricsEnabled  = savedLyricsOn;
-    m_config->lyricsStyle    = savedLyricsStyle;
-    m_config->lyricsOffsetMs = savedLyricsOffset;
+    m_config->mediaCard             = savedMediaCard;
+    m_config->lyricsEnabled         = savedLyricsOn;
+    m_config->lyricsStyle           = savedLyricsStyle;
+    m_config->lyricsClassicEnhanced = savedLyricsClassicEnh;
+    m_config->lyricsOffsetMs        = savedLyricsOffset;
 
     if (m_config->edgeLightingEnabled != prevEdgeOn && m_onEdgeLightingToggled)
     {
@@ -1667,14 +1758,29 @@ void LightingStudioWindow::ToggleEdgeLightingEnabled()
     if (m_hWnd) InvalidateRect(m_hWnd, nullptr, FALSE);
 }
 
+void LightingStudioWindow::SelectLyricsMode(settings::LyricsStyle style, bool classicEnhanced)
+{
+    if (!m_config) return;
+    const auto sanitizedStyle = settings::SanitizeLyricsStyle(static_cast<int32_t>(style));
+    const bool sanitizedEnhanced = (sanitizedStyle == settings::LyricsStyle::Classic) && classicEnhanced;
+    m_config->lyricsStyle = sanitizedStyle;
+    m_config->lyricsClassicEnhanced = sanitizedEnhanced;
+    if (m_onLyricsStyleChanged)
+    {
+        m_onLyricsStyleChanged(m_config->lyricsStyle, m_config->lyricsClassicEnhanced);
+    }
+    NotifyChanged();
+    if (m_hWnd) InvalidateRect(m_hWnd, nullptr, FALSE);
+}
+
 bool LightingStudioWindow::IsLeftColumnHandCursor(float x, float y) const
 {
     // Master Lyrics toggle switch
     if (x >= 364.0f && x <= 416.0f && y >= 18.0f && y <= 42.0f) return true;
-    // Classic style selector pill
-    if (x >= 24.0f && x <= 148.0f && y >= 198.0f && y <= 232.0f) return true;
+    // Lyrics Animation style chooser pill buttons
+    if (HitTestLyricsStyleChoice(x, y) >= 0) return true;
     // Timing sync 5 buttons (-0.5s, -0.1s, 0.0s, +0.1s, +0.5s)
-    if (y >= 286.0f && y <= 322.0f && x >= 24.0f && x <= 416.0f)
+    if (y >= SYNC_BTN_Y && y <= SYNC_BTN_Y + SYNC_BTN_H && x >= 24.0f && x <= 416.0f)
     {
         float local = x - 24.0f;
         int idx = static_cast<int>(local / 80.0f);
@@ -1739,18 +1845,16 @@ bool LightingStudioWindow::HandleLeftColumnClick(float x, float y)
         return true;
     }
 
-    // Lyrics Animation style selector: Classic
-    if (x >= 24.0f && x <= 148.0f && y >= 198.0f && y <= 232.0f)
+    // Lyrics Animation style chooser pill buttons
+    const int styleIdx = HitTestLyricsStyleChoice(x, y);
+    if (styleIdx >= 0 && styleIdx < static_cast<int>(std::size(kLyricsStyleChoices)))
     {
-        m_config->lyricsStyle = settings::LyricsStyle::Classic;
-        if (m_onLyricsStyleChanged) m_onLyricsStyleChanged(m_config->lyricsStyle);
-        NotifyChanged();
-        InvalidateRect(m_hWnd, nullptr, FALSE);
+        SelectLyricsMode(kLyricsStyleChoices[styleIdx].style, kLyricsStyleChoices[styleIdx].classicEnhanced);
         return true;
     }
 
     // Timing Sync 5 buttons
-    if (y >= 286.0f && y <= 322.0f && x >= 24.0f && x <= 416.0f)
+    if (y >= SYNC_BTN_Y && y <= SYNC_BTN_Y + SYNC_BTN_H && x >= 24.0f && x <= 416.0f)
     {
         float local = x - 24.0f;
         int idx = static_cast<int>(local / 80.0f);

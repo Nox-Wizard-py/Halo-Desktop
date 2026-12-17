@@ -41,11 +41,14 @@ impl LyricsRenderStyle {
 
     /// Returns `true` only for styles whose native renderer is complete and production-enabled.
     pub fn is_implemented(self) -> bool {
-        matches!(self, Self::Classic)
+        matches!(
+            self,
+            Self::Classic | Self::Code | Self::NativeDesign | Self::NativeNotifs
+        )
     }
 
-    /// Accepts only currently implemented styles (`Classic`), rejecting reserved unimplemented
-    /// (`1..=6`) and unknown identifiers cleanly at trust boundaries.
+    /// Accepts production-enabled styles (`0=Classic`, `4=Code`, `5=NativeDesign`, `6=NativeNotifs`),
+    /// rejecting reserved unimplemented (`1..=3`) and unknown identifiers cleanly at trust boundaries.
     pub fn from_raw(value: i32) -> Option<Self> {
         Self::from_reserved_id(value).filter(|s| s.is_implemented())
     }
@@ -192,6 +195,19 @@ pub struct OverlayDiagnosticsSnapshot {
     pub artwork_height: u32,
     pub artwork_cache_bytes: u64,
     pub artwork_display_mode: i32,
+    // Stage 3 (Mirage) renderer & profiling telemetry
+    pub active_mirage_mode: i32,
+    pub mirage_frame_count: u64,
+    pub cold_cpu_render_us: u64,
+    pub warm_cpu_render_us: u64,
+    pub warm_cpu_p95_us: u64,
+    pub frame_interval_median_us: u64,
+    pub frame_interval_p95_us: u64,
+    pub frame_interval_p99_us: u64,
+    pub missed_60hz_frames: u64,
+    pub missed_120hz_frames: u64,
+    pub atlas_upload_count: u64,
+    pub last_reconstruction_us: u64,
 }
 
 /// High-level readiness of the lyrics subsystem mirrored by the overlay.
@@ -599,11 +615,10 @@ pub mod d2d_classic {
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
         CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, HTTRANSPARENT,
-        HWND_TOPMOST, IDC_ARROW, IsWindowVisible, LoadCursorW, MA_NOACTIVATE, RegisterClassExW,
-        SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
-        ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST,
-        WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_EX_TRANSPARENT, WS_POPUP,
+        IDC_ARROW, IsWindowVisible, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SW_HIDE,
+        SW_SHOWNOACTIVATE, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_ERASEBKGND,
+        WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
     use windows::core::{IUnknown, Interface, PCWSTR, w};
 
@@ -1326,15 +1341,6 @@ pub mod d2d_classic {
                 if !self.is_visible() {
                     let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                 }
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    Some(HWND_TOPMOST),
-                    geom.dst_x_px,
-                    geom.dst_y_px,
-                    geom.width_px,
-                    geom.height_px,
-                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                );
                 let _ = UpdateLayeredWindow(
                     self.hwnd,
                     None,
@@ -1666,11 +1672,12 @@ mod tests {
     #[test]
     fn style_registry_reserves_seven_ids_but_allows_only_classic() {
         assert_eq!(LyricsRenderStyle::Classic as i32, 0);
-        assert_eq!(
-            LyricsRenderStyle::from_raw(0),
-            Some(LyricsRenderStyle::Classic)
-        );
-        for reserved_id in 1..=6 {
+        for implemented_id in [0, 4, 5, 6] {
+            let parsed = LyricsRenderStyle::from_raw(implemented_id).expect("implemented style");
+            assert!(parsed.is_implemented());
+            assert_eq!(parsed as i32, implemented_id);
+        }
+        for reserved_id in 1..=3 {
             let parsed = LyricsRenderStyle::from_reserved_id(reserved_id).expect("reserved id");
             assert!(!parsed.is_implemented());
             assert_eq!(LyricsRenderStyle::from_raw(reserved_id), None);
