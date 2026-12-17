@@ -91,6 +91,8 @@ constexpr LyricsStyleChoice kLyricsStyleChoices[] = {
       L"Discrete word highlight \u00B7 Zero animation", L"Classic lyrics display active" },
     { settings::LyricsStyle::Classic, true, L"Classic Enhanced",
       L"Progressive word glow \u00B7 Smooth reveal", L"Classic Enhanced display active" },
+    { settings::LyricsStyle::Constellation, false, L"Constellation",
+      L"Fullscreen floating word stars \u00B7 Connected constellations", L"Constellation fullscreen display active" },
     { settings::LyricsStyle::Code, false, L"Code",
       L"Fullscreen IDE syntax \u00B7 Live cursor typing", L"Code fullscreen display active" },
     { settings::LyricsStyle::NativeDesign, false, L"Native Design",
@@ -138,7 +140,7 @@ struct StyleRowSpec
 
 constexpr StyleRowSpec kStyleRows[2] = {
     { STYLE_ROW1_Y, 3, 0 },
-    { STYLE_ROW2_Y, 2, 3 },
+    { STYLE_ROW2_Y, 3, 3 },
 };
 
 int HitTestLyricsStyleChoice(float x, float y) noexcept
