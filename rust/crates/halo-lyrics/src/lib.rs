@@ -17,6 +17,7 @@ pub mod overlay;
 pub mod parser;
 pub mod provider;
 pub mod style_code;
+pub mod style_constellation;
 pub mod style_design;
 pub mod style_notifs;
 pub mod style_renderer;
