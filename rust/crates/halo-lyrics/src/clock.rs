@@ -75,6 +75,7 @@ pub struct PlaybackObservation {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClockEstimate {
     pub track_generation: u64,
+    pub seek_epoch: u64,
     pub estimated_position_100ns: i64,
     pub estimated_position_ms: u64,
     pub authoritative_position_100ns: i64,
@@ -91,6 +92,7 @@ impl Default for ClockEstimate {
     fn default() -> Self {
         Self {
             track_generation: 0,
+            seek_epoch: 0,
             estimated_position_100ns: 0,
             estimated_position_ms: 0,
             authoritative_position_100ns: 0,
@@ -110,6 +112,7 @@ impl Default for ClockEstimate {
 pub struct PlaybackClock {
     has_state: bool,
     track_generation: u64,
+    seek_epoch: u64,
     session_id: String,
     status: ClockPlaybackStatus,
     has_position: bool,
@@ -143,6 +146,7 @@ impl PlaybackClock {
         Self {
             has_state: false,
             track_generation: 0,
+            seek_epoch: 0,
             session_id: String::new(),
             status: ClockPlaybackStatus::Unknown,
             has_position: false,
@@ -209,6 +213,9 @@ impl PlaybackClock {
         }
 
         if track_changed {
+            if self.has_state {
+                self.seek_epoch = self.seek_epoch.wrapping_add(1);
+            }
             self.has_state = true;
             self.track_generation = obs.track_generation;
             self.session_id.clear();
@@ -313,6 +320,7 @@ impl PlaybackClock {
             self.slew_offset_100ns = 0;
             self.last_correction_ms = delta_ms;
             self.last_reconcile_mode = ReconcileMode::ExplicitSeek;
+            self.seek_epoch = self.seek_epoch.wrapping_add(1);
             self.monotonic_floor_100ns = projected_auth_at_eval_100ns;
             return true;
         }
@@ -325,6 +333,9 @@ impl PlaybackClock {
             } else {
                 projected_auth_at_eval_100ns
             };
+            if chosen_100ns.saturating_add(self.deadband_100ns) < prev_est_100ns {
+                self.seek_epoch = self.seek_epoch.wrapping_add(1);
+            }
             self.anchor_position_100ns = chosen_100ns;
             self.anchor_monotonic_ns = eval_ns;
             self.slew_start_ns = 0;
@@ -398,6 +409,7 @@ impl PlaybackClock {
 
     fn reset_to_cleared(&mut self, obs: &PlaybackObservation) {
         self.has_state = false;
+        self.seek_epoch = self.seek_epoch.wrapping_add(1);
         self.track_generation = obs.track_generation;
         self.session_id.clear();
         self.status = ClockPlaybackStatus::Closed;
@@ -450,6 +462,7 @@ impl PlaybackClock {
         if !self.has_state || !self.has_position {
             return ClockEstimate {
                 track_generation: self.track_generation,
+                seek_epoch: self.seek_epoch,
                 playback_rate: self.playback_rate,
                 duration_ms: self.duration_100ns.map(|d| (d.max(0) / 10_000) as u64),
                 confidence: ClockConfidence::Unavailable,
@@ -494,6 +507,7 @@ impl PlaybackClock {
 
         ClockEstimate {
             track_generation: self.track_generation,
+            seek_epoch: self.seek_epoch,
             estimated_position_100ns: est_100ns,
             estimated_position_ms: ((est_100ns.max(0) + 5_000) / 10_000) as u64,
             authoritative_position_100ns: self.authoritative_position_100ns,
@@ -774,5 +788,86 @@ mod tests {
         // 10-minute track at 48kHz-like QPC conversion has zero accumulating drift.
         let ns_10m = qpc_to_ns(10_000_000 * 600, 10_000_000);
         assert_eq!(ns_10m, 600_000_000_000);
+    }
+
+    #[test]
+    fn restart_and_seek_stress_30_consecutive() {
+        let mut clock = PlaybackClock::new();
+        let mut t_ns = 1_000_000_000_u64;
+        let mut init = obs(t_ns, 0, ClockPlaybackStatus::Playing);
+        init.duration_100ns = 240_000 * 10_000;
+        assert!(clock.update(&init));
+        let mut last_epoch = clock.estimate_at(t_ns).seek_epoch;
+
+        // 32 consecutive mid-song restarts (playing), testing both explicit seek flag and >1s jump without flag.
+        for i in 0..32u64 {
+            t_ns += 65_000_000_000;
+            let pre = clock.estimate_at(t_ns);
+            assert!(pre.estimated_position_ms >= 60_000, "i={i} pre={pre:?}");
+
+            let mut restart = obs(t_ns, 0, ClockPlaybackStatus::Playing);
+            restart.duration_100ns = 240_000 * 10_000;
+            restart.is_seek_discontinuity = i % 2 == 0;
+            assert!(clock.update(&restart));
+
+            let post = clock.estimate_at(t_ns + 50_000_000);
+            assert!(
+                post.estimated_position_ms <= 120,
+                "restart #{i} did not reset position: {post:?}"
+            );
+            assert!(
+                post.seek_epoch > last_epoch,
+                "restart #{i} must bump seek_epoch ({} -> {})",
+                last_epoch,
+                post.seek_epoch
+            );
+            last_epoch = post.seek_epoch;
+
+            // Backward (-8s) and forward (+25s) seeks while playing.
+            t_ns += 12_000_000_000;
+            let mut fwd = obs(t_ns, 37_000, ClockPlaybackStatus::Playing);
+            fwd.duration_100ns = 240_000 * 10_000;
+            fwd.is_seek_discontinuity = true;
+            clock.update(&fwd);
+            let fwd_est = clock.estimate_at(t_ns);
+            assert_eq!(fwd_est.estimated_position_ms, 37_000);
+            assert!(fwd_est.seek_epoch > last_epoch);
+            last_epoch = fwd_est.seek_epoch;
+
+            t_ns += 1_000_000_000;
+            let mut bwd = obs(t_ns, 29_000, ClockPlaybackStatus::Playing);
+            bwd.duration_100ns = 240_000 * 10_000;
+            bwd.is_seek_discontinuity = true;
+            clock.update(&bwd);
+            let bwd_est = clock.estimate_at(t_ns);
+            assert_eq!(bwd_est.estimated_position_ms, 29_000);
+            assert!(bwd_est.seek_epoch > last_epoch);
+            last_epoch = bwd_est.seek_epoch;
+        }
+
+        // Paused backward seek (both large and small -450ms) and resume from 0:00 restart.
+        t_ns += 2_000_000_000;
+        let mut paused = obs(t_ns, 42_000, ClockPlaybackStatus::Paused);
+        paused.duration_100ns = 240_000 * 10_000;
+        clock.update(&paused);
+        last_epoch = clock.estimate_at(t_ns).seek_epoch;
+
+        t_ns += 500_000_000;
+        let mut paused_small_bwd = obs(t_ns, 41_550, ClockPlaybackStatus::Paused);
+        paused_small_bwd.duration_100ns = 240_000 * 10_000;
+        clock.update(&paused_small_bwd);
+        let p_bwd = clock.estimate_at(t_ns);
+        assert_eq!(p_bwd.estimated_position_ms, 41_550);
+        assert!(p_bwd.seek_epoch > last_epoch);
+        last_epoch = p_bwd.seek_epoch;
+
+        t_ns += 500_000_000;
+        let mut paused_restart_resume = obs(t_ns, 0, ClockPlaybackStatus::Playing);
+        paused_restart_resume.duration_100ns = 240_000 * 10_000;
+        paused_restart_resume.is_seek_discontinuity = true;
+        clock.update(&paused_restart_resume);
+        let resumed = clock.estimate_at(t_ns);
+        assert_eq!(resumed.estimated_position_ms, 0);
+        assert!(resumed.seek_epoch > last_epoch);
     }
 }
