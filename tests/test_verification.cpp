@@ -3005,7 +3005,45 @@ void TestStage3MirageHotfixStyleSelectorAndEscPriority()
         std::cout << "  FAIL reopen: vis=" << (int)ov.is_visible << " state=" << ov.presentation_state << " fb=" << ov.fallback_reason << "\n";
         std::abort();
     }
-    std::cout << "  -> Check 5b.3 (reopened) ok, shutting down...\n";
+    std::cout << "  -> Check 5b.3 (reopened) ok, checking Edge Lighting Z-order above fullscreen lyrics...\n";
+
+    // Edge Lighting must remain strictly ABOVE fullscreen Rust lyrics (and Media Card) without Rust fighting back
+    lumn::platform::Window plasmaWin;
+    if (!plasmaWin.Initialize(GetModuleHandleW(nullptr), nullptr, true)) std::abort();
+    if (!bridge.SetLyricsStyle(HALO_LYRICS_STYLE_CODE)) std::abort();
+    if (!bridge.UpdateLyricsOverlay()) std::abort();
+    HWND gpuLyricsHwnd = nullptr;
+    auto zDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+    while (std::chrono::steady_clock::now() < zDeadline)
+    {
+        gpuLyricsHwnd = FindWindowW(L"HaloGpuLyricsOverlayClass", nullptr);
+        if (gpuLyricsHwnd && IsWindowVisible(gpuLyricsHwnd)) break;
+        bridge.UpdateLyricsOverlay();
+        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    }
+    if (!gpuLyricsHwnd || !IsWindowVisible(gpuLyricsHwnd))
+    {
+        std::cout << "  FAIL Z-order: HaloGpuLyricsOverlayClass not visible\n";
+        std::abort();
+    }
+    if ((GetWindowLongW(gpuLyricsHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0)
+    {
+        std::cout << "  FAIL Z-order: fullscreen lyrics lost WS_EX_TOPMOST\n";
+        std::abort();
+    }
+    for (int f = 0; f < 5; ++f)
+    {
+        lumn::platform::MaintainOverlayTopmostOrder(nullptr, plasmaWin.GetHandle());
+        bridge.UpdateLyricsOverlay();
+        std::this_thread::sleep_for(std::chrono::milliseconds(18));
+        if (lumn::platform::HasOwnTopmostWindowAbove(plasmaWin.GetHandle()))
+        {
+            std::cout << "  FAIL Z-order: fullscreen lyrics climbed back above Edge Lighting on frame " << f << "\n";
+            std::abort();
+        }
+    }
+    plasmaWin.Shutdown();
+    std::cout << "  -> Check 5d (Edge Lighting above fullscreen lyrics) passed.\n";
 
     bridge.Shutdown();
     std::cout << "  -> Check 5c (dismissal, track-change non-reopen, reopen & shutdown) passed.\n";
