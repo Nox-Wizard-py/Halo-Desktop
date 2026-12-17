@@ -38,16 +38,18 @@ enum class SolidColorMode : int
 
 enum class LyricsStyle : int
 {
-    Classic      = 0,
-    // 1..=3 reserved for Constellation, Fisheye, FisheyeVisual (Stage 4)
-    Code         = 4,
-    NativeDesign = 5,
-    NativeNotifs = 6
+    Classic       = 0,
+    Constellation = 1,
+    // 2..=3 reserved for Fisheye, FisheyeVisual (Stage 4)
+    Code          = 4,
+    NativeDesign  = 5,
+    NativeNotifs  = 6
 };
 
 inline bool IsImplementedLyricsStyle(int32_t rawStyle) noexcept
 {
     return rawStyle == static_cast<int32_t>(LyricsStyle::Classic)
+        || rawStyle == static_cast<int32_t>(LyricsStyle::Constellation)
         || rawStyle == static_cast<int32_t>(LyricsStyle::Code)
         || rawStyle == static_cast<int32_t>(LyricsStyle::NativeDesign)
         || rawStyle == static_cast<int32_t>(LyricsStyle::NativeNotifs);
