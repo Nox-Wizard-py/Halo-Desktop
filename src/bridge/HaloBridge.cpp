@@ -496,6 +496,39 @@ bool HaloBridge::GetMirageDiagnostics(HaloMirageDiagnostics& outDiag) const noex
     return halo_bridge_get_mirage_diagnostics(&outDiag) == HALO_BRIDGE_OK;
 }
 
+bool HaloBridge::GetProviderRoster(std::vector<HaloProviderEntry>& outEntries, bool& outIsAuto) const noexcept
+{
+    size_t count = 0;
+    uint8_t isAuto = 1;
+    if (halo_bridge_get_provider_roster(nullptr, 0, &count, &isAuto) != HALO_BRIDGE_OK)
+    {
+        return false;
+    }
+    outEntries.assign(count, HaloProviderEntry{});
+    if (count > 0 &&
+        halo_bridge_get_provider_roster(outEntries.data(), outEntries.size(), &count, &isAuto) != HALO_BRIDGE_OK)
+    {
+        return false;
+    }
+    outEntries.resize(count);
+    outIsAuto = (isAuto != 0);
+    return true;
+}
+
+bool HaloBridge::SetPreferredProvider(const std::string& providerId) noexcept
+{
+    HaloUtf8Slice slice{
+        providerId.empty() ? nullptr : reinterpret_cast<const uint8_t*>(providerId.data()),
+        providerId.size()
+    };
+    return halo_bridge_set_preferred_provider(slice) == HALO_BRIDGE_OK;
+}
+
+bool HaloBridge::ProbeLyricsProviders() noexcept
+{
+    return halo_bridge_probe_lyrics_providers() == HALO_BRIDGE_OK;
+}
+
 HaloBridgeStatus HaloBridge::SubmitSyntheticLyrics(uint64_t trackGeneration,
                                                    HaloLyricsFormatKind formatKind,
                                                    const std::string& providerId,
