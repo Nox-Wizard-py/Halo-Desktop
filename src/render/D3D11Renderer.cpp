@@ -647,6 +647,7 @@ void D3D11Renderer::Render(float time, float phase, float bloom, float audioLeve
         diff += std::abs(m_targetColor2[i] - m_constants.color2[i]);
         diff += std::abs(m_targetColor3[i] - m_constants.color3[i]);
     }
+    diff += std::abs(m_targetBalance - m_constants.balance);
 
     if (diff < 0.004f)
     {
