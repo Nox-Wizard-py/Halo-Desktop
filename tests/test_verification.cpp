@@ -639,6 +639,7 @@ void TestLightingStudioAndSettingsPersistence()
     if (std::abs(cfgDefault.thickness - 1.0f) > 0.001f) std::abort();
     if (std::abs(cfgDefault.glowIntensity - 1.0f) > 0.001f) std::abort();
     if (std::abs(cfgDefault.animationSpeed - 1.0f) > 0.001f) std::abort();
+    if (std::abs(cfgDefault.edgeBlend - 0.50f) > 0.001f) std::abort();
 
     // 2. Validate Mixed Mode and Solid Mode Registry Persistence
     LightingConfig cfgSave;
@@ -650,6 +651,7 @@ void TestLightingStudioAndSettingsPersistence()
     cfgSave.thickness = 1.6f;
     cfgSave.glowIntensity = 1.4f;
     cfgSave.animationSpeed = 1.8f;
+    cfgSave.edgeBlend = 0.25f;
 
     bool saveOk = cfgSave.Save();
     if (!saveOk) std::abort();
@@ -662,6 +664,7 @@ void TestLightingStudioAndSettingsPersistence()
     if (std::abs(cfgLoaded.thickness - 1.6f) > 0.05f) std::abort();
     if (std::abs(cfgLoaded.glowIntensity - 1.4f) > 0.05f) std::abort();
     if (std::abs(cfgLoaded.animationSpeed - 1.8f) > 0.05f) std::abort();
+    if (std::abs(cfgLoaded.edgeBlend - 0.25f) > 0.02f) std::abort();
     if (std::abs(cfgLoaded.color1[0] - 0.20f) > 0.05f) std::abort();
     if (std::abs(cfgLoaded.solidColor[0] - 0.11f) > 0.05f) std::abort();
 
@@ -704,6 +707,21 @@ void TestLightingStudioAndSettingsPersistence()
     // Show window
     studio.Show();
     if (!studio.IsVisible()) std::abort();
+
+    // Verify Edge Lighting Blend capsule click + drag updates edgeBlend [0.0, 1.0] and fires callback
+    {
+        UINT dpi = GetDpiForWindow(hStudioWnd);
+        float scale = static_cast<float>(dpi > 0 ? dpi : 96u) / 96.0f;
+        auto lpDip = [&](float dx, float dy) {
+            return MAKELPARAM(static_cast<int>(dx * scale + 0.5f), static_cast<int>(dy * scale + 0.5f));
+        };
+        notifyFired = false;
+        SendMessageW(hStudioWnd, WM_LBUTTONDOWN, MK_LBUTTON, lpDip(440.0f + 49.0f, 542.0f));
+        if (!notifyFired || std::abs(cfgLoaded.edgeBlend - 0.0f) > 0.02f) std::abort();
+        SendMessageW(hStudioWnd, WM_MOUSEMOVE, MK_LBUTTON, lpDip(440.0f + 391.0f, 542.0f));
+        SendMessageW(hStudioWnd, WM_LBUTTONUP, 0, lpDip(440.0f + 391.0f, 542.0f));
+        if (std::abs(cfgLoaded.edgeBlend - 1.0f) > 0.02f) std::abort();
+    }
 
     // Re-opening while open maintains same handle and visibility (no duplicates)
     HWND prevHandle = studio.GetHandle();
@@ -2860,8 +2878,44 @@ void TestStage3MirageHotfixStyleSelectorAndEscPriority()
     {
         std::abort();
     }
+    // Verify Halo Studio is topmost while open (above fullscreen lyrics) and demotes when hidden
+    if ((GetWindowLongW(studio.GetHandle(), GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) { std::cout << "  FAIL studio topmost on Show\n"; std::abort(); }
+    // Verify in-place provider dropdown opens, fires selection for Auto and cached provider, and ESC closes dropdown first
+    {
+        lumn::ui::LyricsPanelState ps;
+        ps.hasTrack = true;
+        ps.trackGeneration = 1;
+        ps.title = L"Test Song";
+        ps.artist = L"Artist";
+        ps.providerLabel = L"Word-synced \u00B7 LastWave Lyrics";
+        ps.lyricsStatus = HALO_LYRICS_READY;
+        ps.isAutoProvider = true;
+        ps.providers.push_back({ "lastwave", L"LastWave Lyrics", HALO_PROVIDER_AVAILABLE, HALO_SYNC_WORD, true, false });
+        ps.providers.push_back({ "lrclib", L"LRCLIB", HALO_PROVIDER_AVAILABLE, HALO_SYNC_LINE, false, false });
+        studio.SetLyricsPanelState(ps);
+
+        std::string chosenProv = "unset";
+        int openCount = 0;
+        studio.SetOnProviderMenuOpened([&]() { ++openCount; });
+        studio.SetOnProviderSelected([&](const std::string& pid) { chosenProv = pid; });
+
+        clickDip(220.0f, 134.0f); // Open provider dropdown
+        if (openCount != 1) { std::cout << "  FAIL openCount=" << openCount << "\n"; std::abort(); }
+        // First ESC closes dropdown without hiding Studio
+        SendMessageW(studio.GetHandle(), WM_KEYDOWN, VK_ESCAPE, 0);
+        if (!studio.IsVisible()) { std::cout << "  FAIL ESC hid studio\n"; std::abort(); }
+
+        clickDip(220.0f, 134.0f); // Reopen dropdown
+        clickDip(220.0f, 222.0f); // Row 2 = LRCLIB (menu top 148 + 4 + 2 * 28 = 208..236)
+        if (chosenProv != "lrclib") { std::cout << "  FAIL chosenProv=" << chosenProv << "\n"; std::abort(); }
+
+        clickDip(220.0f, 134.0f); // Reopen dropdown
+        clickDip(220.0f, 166.0f); // Row 0 = Auto (152..180)
+        if (!chosenProv.empty()) { std::cout << "  FAIL auto chosenProv=" << chosenProv << "\n"; std::abort(); }
+    }
     SendMessageW(studio.GetHandle(), WM_KEYDOWN, VK_ESCAPE, 0);
-    if (studio.IsVisible()) std::abort(); // Single ESC hid Studio cleanly
+    if (studio.IsVisible()) { std::cout << "  FAIL second ESC did not hide studio\n"; std::abort(); }
+    if ((GetWindowLongW(studio.GetHandle(), GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) { std::cout << "  FAIL studio stayed topmost on Hide\n"; std::abort(); }
     studio.Shutdown();
     std::cout << "  -> Check 4 (Studio pill chooser clicks & single-ESC) passed.\n";
 
