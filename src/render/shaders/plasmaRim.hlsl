@@ -167,23 +167,24 @@ float4 PSMain(VS_OUTPUT input) : SV_Target
     // Parameterize active illuminated span from trailing tail to leading head [0.0, 1.0]
     float s = saturate((cyclicDiff + activeHalfSpan) / (2.0f * activeHalfSpan));
 
-    // Dynamic balance modulation of palette transition knot
-    float splitMid = lerp(0.45f, 0.55f, Balance);
+    // Dynamic balance modulation of palette transition knots (default Balance=0.5 gives k1=0.35, k2=0.65)
+    float k1 = lerp(0.18f, 0.52f, saturate(Balance));
+    float k2 = lerp(0.45f, 0.85f, saturate(Balance));
 
     float3 artworkCol;
-    if (s < 0.35f)
+    if (s < k1)
     {
-        float tSub = smoothstep(0.08f, 0.35f, s);
+        float tSub = smoothstep(0.04f, k1, s);
         artworkCol = lerp(DeepColor.rgb, Color2.rgb, tSub);
     }
-    else if (s < splitMid + 0.15f)
+    else if (s < k2)
     {
-        float tSub = smoothstep(0.35f, splitMid + 0.15f, s);
+        float tSub = smoothstep(k1, k2, s);
         artworkCol = lerp(Color2.rgb, HotColor.rgb, tSub);
     }
     else
     {
-        float tSub = smoothstep(splitMid + 0.15f, 0.92f, s);
+        float tSub = smoothstep(k2, 0.96f, s);
         artworkCol = lerp(HotColor.rgb, Color3.rgb, tSub);
     }
 
