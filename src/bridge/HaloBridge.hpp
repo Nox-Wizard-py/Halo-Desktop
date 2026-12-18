@@ -113,6 +113,9 @@ public:
     bool SetSpectrumDiagnosticSurface(bool enabled) noexcept;
     bool SetMirageDiagnosticMode(int32_t styleId, bool classicEnhanced = false) noexcept;
     bool GetMirageDiagnostics(HaloMirageDiagnostics& outDiag) const noexcept;
+    bool GetProviderRoster(std::vector<HaloProviderEntry>& outEntries, bool& outIsAuto) const noexcept;
+    bool SetPreferredProvider(const std::string& providerId) noexcept;
+    bool ProbeLyricsProviders() noexcept;
     HaloBridgeStatus SubmitSyntheticLyrics(uint64_t trackGeneration,
                                            HaloLyricsFormatKind formatKind,
                                            const std::string& providerId,
