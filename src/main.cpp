@@ -478,6 +478,19 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
             rustBridge.UpdateLyricsOverlay();
         }
     });
+    lightingStudio.SetOnProviderMenuOpened([&rustBridge, rustBridgeInitialized]() {
+        if (rustBridgeInitialized)
+        {
+            rustBridge.ProbeLyricsProviders();
+        }
+    });
+    lightingStudio.SetOnProviderSelected([&rustBridge, rustBridgeInitialized](const std::string& providerId) {
+        if (rustBridgeInitialized)
+        {
+            rustBridge.SetPreferredProvider(providerId);
+            rustBridge.UpdateLyricsOverlay();
+        }
+    });
 
     auto syncEscapeHotkey = [&]() {
         const bool lyricsVisible = rustBridgeInitialized && lightingConfig.lyricsEnabled && lyricsSessionAllowed;
@@ -647,6 +660,26 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
                     panelState.cacheHit = (panelLyrics.cache_hit != 0);
                     panelState.offlineMode = (panelLyrics.offline_mode != 0);
                     panelState.providerLabel = FormatLyricsProviderLabel(panelState.hasTrack, panelLyrics, provUtf8);
+                    std::vector<HaloProviderEntry> roster;
+                    bool isAuto = true;
+                    if (rustBridge.GetProviderRoster(roster, isAuto))
+                    {
+                        panelState.isAutoProvider = isAuto;
+                        panelState.providers.reserve(roster.size());
+                        for (const auto& entry : roster)
+                        {
+                            const char* idPtr = reinterpret_cast<const char*>(entry.provider_id);
+                            std::string pid(idPtr, strnlen(idPtr, sizeof(entry.provider_id)));
+                            panelState.providers.push_back(lumn::ui::LyricsProviderOption{
+                                pid,
+                                FriendlyProviderName(pid),
+                                entry.availability,
+                                entry.sync_quality,
+                                entry.is_active != 0,
+                                entry.is_preferred != 0
+                            });
+                        }
+                    }
                 }
             }
             else
@@ -664,6 +697,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         }
         float animTime = static_cast<float>(accumulatedAnimTime);
 
+        const float blendSlider = std::clamp(lightingConfig.edgeBlend, 0.0f, 1.0f);
         // Upload palette to renderer (Artwork, Mixed, or Solid)
         if (lightingConfig.colorSource == lumn::settings::ColorSourceMode::Solid)
         {
@@ -673,7 +707,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
                 lightingConfig.solidColor,
                 lightingConfig.solidColor,
                 lightingConfig.solidColor,
-                0.50f,
+                blendSlider,
                 0
             );
         }
@@ -691,18 +725,23 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
                 deep,
                 lightingConfig.color2,
                 lightingConfig.color3,
-                0.50f,
+                blendSlider,
                 0
             );
         }
         else
         {
+            // Map 0.50 -> extracted artwork balance while letting 0.0/1.0 sweep the full range.
+            const float artBal = std::clamp(trackInfo.palette.balance, 0.0f, 1.0f);
+            const float effectiveBalance = (blendSlider <= 0.5f)
+                ? (artBal * (blendSlider * 2.0f))
+                : (artBal + (1.0f - artBal) * ((blendSlider - 0.5f) * 2.0f));
             renderer.SetTargetPalette(
                 trackInfo.palette.hot,
                 trackInfo.palette.deep,
                 trackInfo.palette.color2,
                 trackInfo.palette.color3,
-                trackInfo.palette.balance,
+                effectiveBalance,
                 trackInfo.generation
             );
         }
@@ -734,8 +773,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
             }
         }
 
-        // Keep Edge Lighting above Media Card and fullscreen/compact Lyrics or AOD without steady-state SetWindowPos churn
-        lumn::platform::MaintainOverlayTopmostOrder(mediaCard.GetHandle(), window.GetHandle());
+        // Keep Edge Lighting above Media Card/fullscreen lyrics, and keep Halo Studio above fullscreen lyrics when open
+        lumn::platform::MaintainOverlayTopmostOrder(mediaCard.GetHandle(), window.GetHandle(), lightingStudio.GetHandle());
 
         // Phase 2B headless diagnostic trace (logs transitions or `--lyrics-diag` active lines).
         if (rustBridgeInitialized)
