@@ -14,6 +14,16 @@
 namespace lumn::ui
 {
 
+struct LyricsProviderOption
+{
+    std::string  id;
+    std::wstring name;
+    int32_t      availability = 0; // HALO_PROVIDER_*
+    int32_t      syncQuality  = 0; // HALO_SYNC_*
+    bool         isActive     = false;
+    bool         isPreferred  = false;
+};
+
 struct LyricsPanelState
 {
     bool         hasTrack        = false;
@@ -25,6 +35,8 @@ struct LyricsPanelState
     int32_t      syncQuality     = 0; // HALO_SYNC_*
     bool         cacheHit        = false;
     bool         offlineMode     = false;
+    bool         isAutoProvider  = true;
+    std::vector<LyricsProviderOption> providers;
     std::vector<uint8_t> artworkRGBA;
     uint32_t     artworkWidth    = 0;
     uint32_t     artworkHeight   = 0;
@@ -55,6 +67,8 @@ public:
     void SetOnEdgeLightingToggled(std::function<void(bool)> cb) { m_onEdgeLightingToggled = std::move(cb); }
     void SetOnLyricsOffsetChanged(std::function<void(int)> cb) { m_onLyricsOffsetChanged = std::move(cb); }
     void SetOnLyricsStyleChanged(std::function<void(settings::LyricsStyle, bool)> cb) { m_onLyricsStyleChanged = std::move(cb); }
+    void SetOnProviderSelected(std::function<void(const std::string&)> cb) { m_onProviderSelected = std::move(cb); }
+    void SetOnProviderMenuOpened(std::function<void()> cb) { m_onProviderMenuOpened = std::move(cb); }
 
     // Helpers exposed cleanly for automated verification tests
     void AdjustLyricsOffsetMs(int deltaMs);
@@ -88,6 +102,7 @@ private:
     void UpdateColorFromWheel(float mouseX, float mouseY);
     void UpdateBrightnessFromSlider(float mouseX);
     void UpdateAppearanceSlider(int sliderIndex, float mouseX);
+    void UpdateBlendSlider(float mouseX);
     void SelectColorSlot(int index);
     void SelectCardColorSlot(int index);
     void ResetDefaults();
@@ -103,9 +118,13 @@ private:
     std::function<void(bool)> m_onEdgeLightingToggled;
     std::function<void(int)> m_onLyricsOffsetChanged;
     std::function<void(settings::LyricsStyle, bool)> m_onLyricsStyleChanged;
+    std::function<void(const std::string&)> m_onProviderSelected;
+    std::function<void()> m_onProviderMenuOpened;
     media::RimPalette m_artworkPalette;
     LyricsPanelState m_lyricsState;
     uint64_t m_uploadedArtworkGen = 0;
+    bool m_providerMenuOpen = false;
+    int m_hoveredProviderIdx = -1;
 
     // Active Section: 0 = Plasma Lighting, 1 = Media Card Appearance
     int m_currentSection = 0;
@@ -162,7 +181,8 @@ private:
         BrightnessSlider,
         ThicknessSlider,
         GlowSlider,
-        SpeedSlider
+        SpeedSlider,
+        BlendSlider
     } m_dragState = DragState::None;
 
     POINT m_dragOffset = { 0, 0 };
