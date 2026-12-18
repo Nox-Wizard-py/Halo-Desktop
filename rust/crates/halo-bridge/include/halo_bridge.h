@@ -10,7 +10,7 @@ extern "C" {
 // Explicit ABI semantic version (Major.Minor).
 // Breaking layout/signature changes bump MAJOR; backwards-compatible additions bump MINOR.
 #define HALO_BRIDGE_ABI_VERSION_MAJOR 1u
-#define HALO_BRIDGE_ABI_VERSION_MINOR 7u
+#define HALO_BRIDGE_ABI_VERSION_MINOR 8u
 #define HALO_BRIDGE_ABI_VERSION ((HALO_BRIDGE_ABI_VERSION_MAJOR << 16) | HALO_BRIDGE_ABI_VERSION_MINOR)
 
 // Status codes returned across the C ABI (explicit int32_t representation).
@@ -439,8 +439,41 @@ int32_t halo_bridge_set_spectrum_diagnostic_surface(uint8_t enabled);
 // accepts `0` with `classic_enhanced`, `4` Code, `5` Native Design, `6` Native Notifs).
 int32_t halo_bridge_set_mirage_diagnostic_mode(int32_t style_id, uint8_t classic_enhanced);
 
+// Per-provider availability state for the Lyrics Studio provider selector.
+typedef enum HaloProviderAvailability {
+    HALO_PROVIDER_IDLE = 0,
+    HALO_PROVIDER_LOADING = 1,
+    HALO_PROVIDER_AVAILABLE = 2,
+    HALO_PROVIDER_INSTRUMENTAL = 3,
+    HALO_PROVIDER_UNAVAILABLE = 4
+} HaloProviderAvailability;
+
+// Fixed-size POD entry describing one configured lyrics provider for the active track (40 bytes).
+typedef struct HaloProviderEntry {
+    uint8_t provider_id[24];
+    int32_t availability;
+    int32_t sync_quality;
+    uint8_t is_active;
+    uint8_t is_preferred;
+    uint8_t reserved[6];
+} HaloProviderEntry;
+
 // Retrieve Stage 3 Mirage profiling and frame-pacing diagnostics.
 int32_t halo_bridge_get_mirage_diagnostics(HaloMirageDiagnostics* out_diag);
+
+// Copy current per-provider availability entries for the active track generation.
+int32_t halo_bridge_get_provider_roster(
+    HaloProviderEntry* out_entries,
+    size_t max_entries,
+    size_t* out_count,
+    uint8_t* out_is_auto
+);
+
+// Select a preferred lyrics provider by UTF-8 ID (empty slice = Auto best-available mode).
+int32_t halo_bridge_set_preferred_provider(HaloUtf8Slice provider_id);
+
+// Request a non-disruptive background availability probe for all roster providers on the active track.
+int32_t halo_bridge_probe_lyrics_providers(void);
 
 #ifdef __cplusplus
 }
