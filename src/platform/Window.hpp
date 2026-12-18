@@ -56,16 +56,22 @@ inline bool HasOwnTopmostWindowAbove(HWND hwnd, HWND allowedAbove = nullptr) noe
     return false;
 }
 
-// Keep Halo topmost stack ordered bottom-to-top: Fullscreen Lyrics/AOD < Media Card < Edge Lighting.
-inline void MaintainOverlayTopmostOrder(HWND mediaCardHwnd, HWND plasmaHwnd) noexcept
+// Keep Halo topmost stack ordered bottom-to-top: Fullscreen Lyrics/AOD < Media Card < Edge Lighting < Studio (when open).
+inline void MaintainOverlayTopmostOrder(HWND mediaCardHwnd, HWND plasmaHwnd, HWND studioHwnd = nullptr) noexcept
 {
-    if (HasOwnTopmostWindowAbove(mediaCardHwnd, plasmaHwnd))
+    if (HasOwnTopmostWindowAbove(mediaCardHwnd, plasmaHwnd) &&
+        (studioHwnd == nullptr || HasOwnTopmostWindowAbove(mediaCardHwnd, studioHwnd)))
     {
         SetWindowPos(mediaCardHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
-    if (HasOwnTopmostWindowAbove(plasmaHwnd))
+    if (HasOwnTopmostWindowAbove(plasmaHwnd, studioHwnd))
     {
         SetWindowPos(plasmaHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    // Only promote Studio above fullscreen lyrics when Studio is actually open; never steal focus.
+    if (studioHwnd && IsWindowVisible(studioHwnd) && HasOwnTopmostWindowAbove(studioHwnd))
+    {
+        SetWindowPos(studioHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 }
 
