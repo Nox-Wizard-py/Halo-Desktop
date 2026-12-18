@@ -300,6 +300,8 @@ void LightingStudioWindow::Show()
     if (m_hWnd)
     {
         ShowWindow(m_hWnd, SW_SHOWNORMAL);
+        // Promote only Halo Desktop Studio above fullscreen lyrics overlays after showing.
+        SetWindowPos(m_hWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
         SetForegroundWindow(m_hWnd);
         InvalidateRect(m_hWnd, nullptr, FALSE);
     }
@@ -309,6 +311,9 @@ void LightingStudioWindow::Hide()
 {
     if (m_hWnd)
     {
+        m_providerMenuOpen = false;
+        m_hoveredProviderIdx = -1;
+        SetWindowPos(m_hWnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         ShowWindow(m_hWnd, SW_HIDE);
     }
 }
@@ -338,7 +343,23 @@ void LightingStudioWindow::SetLyricsPanelState(const LyricsPanelState& state)
                    (m_lyricsState.title != state.title) ||
                    (m_lyricsState.artist != state.artist) ||
                    (m_lyricsState.providerLabel != state.providerLabel) ||
+                   (m_lyricsState.isAutoProvider != state.isAutoProvider) ||
+                   (m_lyricsState.providers.size() != state.providers.size()) ||
                    (m_lyricsState.artworkWidth != state.artworkWidth);
+    if (!changed)
+    {
+        for (size_t i = 0; i < state.providers.size(); ++i)
+        {
+            const auto& a = m_lyricsState.providers[i];
+            const auto& b = state.providers[i];
+            if (a.id != b.id || a.availability != b.availability || a.syncQuality != b.syncQuality ||
+                a.isActive != b.isActive || a.isPreferred != b.isPreferred)
+            {
+                changed = true;
+                break;
+            }
+        }
+    }
     if (!changed) return;
 
     m_lyricsState = state;
@@ -700,8 +721,14 @@ void LightingStudioWindow::RenderLyricsSection()
     m_brushSolid->SetColor(D2D1::ColorF(0.75f, 0.78f, 0.85f, 1.0f));
     m_renderTarget->DrawText(
         displayProvider.c_str(), static_cast<UINT32>(displayProvider.size()),
-        m_tfTrackMeta.Get(), D2D1::RectF(122.0f, 125.0f, 402.0f, 143.0f), m_brushSolid.Get()
+        m_tfTrackMeta.Get(), D2D1::RectF(122.0f, 125.0f, 386.0f, 143.0f), m_brushSolid.Get()
     );
+    // Subtle chevron marking the provider line as an interactive selector without changing card layout.
+    m_brushSolid->SetColor(D2D1::ColorF(0.68f, 0.71f, 0.80f, 0.90f));
+    const float chevY = m_providerMenuOpen ? 136.0f : 132.0f;
+    const float chevDy = m_providerMenuOpen ? -4.0f : 4.0f;
+    m_renderTarget->DrawLine(D2D1::Point2F(392.0f, chevY), D2D1::Point2F(396.0f, chevY + chevDy), m_brushSolid.Get(), 1.4f);
+    m_renderTarget->DrawLine(D2D1::Point2F(396.0f, chevY + chevDy), D2D1::Point2F(400.0f, chevY), m_brushSolid.Get(), 1.4f);
 
     // Section B: Lyrics Animation Style Chooser (2 pill rows matching studio segmented toggles)
     m_brushSolid->SetColor(D2D1::ColorF(0.58f, 0.60f, 0.68f, 1.0f));
@@ -784,6 +811,99 @@ void LightingStudioWindow::RenderLyricsSection()
     const wchar_t* syncSub = L"Positive advances lyrics earlier · Negative delays lyrics";
     m_brushSolid->SetColor(D2D1::ColorF(0.45f, 0.47f, 0.55f, 1.0f));
     m_renderTarget->DrawText(syncSub, static_cast<UINT32>(wcslen(syncSub)), m_tfSmall.Get(), D2D1::RectF(24.0f, 366.0f, 416.0f, 384.0f), m_brushSolid.Get());
+
+    // In-place Lyrics Provider dropdown overlay (drawn on top of Lyrics Studio controls when open).
+    if (m_providerMenuOpen)
+    {
+        const int itemCount = 1 + static_cast<int>(m_lyricsState.providers.size());
+        constexpr float kMenuL = 106.0f;
+        constexpr float kMenuR = 412.0f;
+        constexpr float kMenuT = 148.0f;
+        constexpr float kRowH = 28.0f;
+        const float kMenuB = kMenuT + 8.0f + static_cast<float>(itemCount) * kRowH;
+
+        D2D1_ROUNDED_RECT shadowRect = D2D1::RoundedRect(D2D1::RectF(kMenuL + 2.0f, kMenuT + 4.0f, kMenuR + 2.0f, kMenuB + 4.0f), 9.0f, 9.0f);
+        m_brushSolid->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.45f));
+        m_renderTarget->FillRoundedRectangle(&shadowRect, m_brushSolid.Get());
+
+        D2D1_ROUNDED_RECT menuRect = D2D1::RoundedRect(D2D1::RectF(kMenuL, kMenuT, kMenuR, kMenuB), 9.0f, 9.0f);
+        m_brushSolid->SetColor(D2D1::ColorF(0.115f, 0.120f, 0.150f, 1.0f));
+        m_renderTarget->FillRoundedRectangle(&menuRect, m_brushSolid.Get());
+        m_brushSolid->SetColor(D2D1::ColorF(0.27f, 0.29f, 0.36f, 1.0f));
+        m_renderTarget->DrawRoundedRectangle(&menuRect, m_brushSolid.Get(), 1.0f);
+
+        for (int row = 0; row < itemCount; ++row)
+        {
+            const float ry = kMenuT + 4.0f + static_cast<float>(row) * kRowH;
+            const bool hovered = (m_hoveredProviderIdx == row);
+            const bool selected = (row == 0)
+                ? m_lyricsState.isAutoProvider
+                : (!m_lyricsState.isAutoProvider && m_lyricsState.providers[static_cast<size_t>(row - 1)].isPreferred);
+            if (hovered || selected)
+            {
+                D2D1_ROUNDED_RECT rowBg = D2D1::RoundedRect(D2D1::RectF(kMenuL + 4.0f, ry + 1.0f, kMenuR - 4.0f, ry + kRowH - 1.0f), 5.0f, 5.0f);
+                m_brushSolid->SetColor(hovered
+                    ? D2D1::ColorF(0.22f, 0.24f, 0.30f, 1.0f)
+                    : D2D1::ColorF(0.17f, 0.185f, 0.235f, 1.0f));
+                m_renderTarget->FillRoundedRectangle(&rowBg, m_brushSolid.Get());
+            }
+
+            if (row == 0)
+            {
+                m_brushSolid->SetColor(D2D1::ColorF(0.133f, 0.773f, 0.369f, m_lyricsState.isAutoProvider ? 1.0f : 0.45f));
+                m_renderTarget->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kMenuL + 16.0f, ry + kRowH * 0.5f), 3.0f, 3.0f), m_brushSolid.Get());
+                m_brushSolid->SetColor(D2D1::ColorF(0.97f, 0.98f, 1.0f, 1.0f));
+                m_renderTarget->DrawText(L"Auto", 4, m_tfTrackMeta.Get(), D2D1::RectF(kMenuL + 26.0f, ry + 5.0f, kMenuL + 140.0f, ry + kRowH), m_brushSolid.Get());
+                const wchar_t* autoSub = m_lyricsState.isAutoProvider ? L"Best available \u2713" : L"Best available";
+                m_brushSolid->SetColor(D2D1::ColorF(0.58f, 0.62f, 0.72f, 1.0f));
+                m_renderTarget->DrawText(autoSub, static_cast<UINT32>(wcslen(autoSub)), m_tfMono.Get(), D2D1::RectF(kMenuL + 150.0f, ry + 6.0f, kMenuR - 10.0f, ry + kRowH), m_brushSolid.Get());
+            }
+            else
+            {
+                const auto& opt = m_lyricsState.providers[static_cast<size_t>(row - 1)];
+                if (opt.availability == 2 || opt.availability == 3)
+                {
+                    m_brushSolid->SetColor(D2D1::ColorF(0.133f, 0.773f, 0.369f, 1.0f));
+                }
+                else if (opt.availability == 1)
+                {
+                    m_brushSolid->SetColor(D2D1::ColorF(0.96f, 0.62f, 0.04f, 1.0f));
+                }
+                else
+                {
+                    m_brushSolid->SetColor(D2D1::ColorF(0.42f, 0.44f, 0.50f, 1.0f));
+                }
+                m_renderTarget->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kMenuL + 16.0f, ry + kRowH * 0.5f), 3.0f, 3.0f), m_brushSolid.Get());
+
+                m_brushSolid->SetColor(opt.availability == 4
+                    ? D2D1::ColorF(0.55f, 0.57f, 0.63f, 1.0f)
+                    : D2D1::ColorF(0.92f, 0.94f, 0.98f, 1.0f));
+                m_renderTarget->DrawText(opt.name.c_str(), static_cast<UINT32>(opt.name.size()), m_tfTrackMeta.Get(), D2D1::RectF(kMenuL + 26.0f, ry + 5.0f, kMenuL + 172.0f, ry + kRowH), m_brushSolid.Get());
+
+                const wchar_t* statusTxt = L"Check";
+                if (opt.availability == 1) statusTxt = L"Checking...";
+                else if (opt.availability == 3) statusTxt = L"Instrumental";
+                else if (opt.availability == 4) statusTxt = L"Unavailable";
+                else if (opt.availability == 2)
+                {
+                    switch (opt.syncQuality)
+                    {
+                    case 4:  statusTxt = L"Syllable"; break;
+                    case 3:  statusTxt = L"Word-synced"; break;
+                    case 2:  statusTxt = L"Line-synced"; break;
+                    case 1:  statusTxt = L"Unsynced"; break;
+                    default: statusTxt = L"Available"; break;
+                    }
+                }
+                std::wstring badge = statusTxt;
+                if (opt.isActive) badge += L" \u2713";
+                m_brushSolid->SetColor(opt.isActive
+                    ? D2D1::ColorF(0.35f, 0.85f, 0.55f, 1.0f)
+                    : D2D1::ColorF(0.58f, 0.62f, 0.72f, 1.0f));
+                m_renderTarget->DrawText(badge.c_str(), static_cast<UINT32>(badge.size()), m_tfMono.Get(), D2D1::RectF(kMenuL + 168.0f, ry + 6.0f, kMenuR - 10.0f, ry + kRowH), m_brushSolid.Get());
+            }
+        }
+    }
 }
 
 void LightingStudioWindow::Render()
@@ -1107,9 +1227,18 @@ void LightingStudioWindow::RenderPlasmaSection()
         m_renderTarget->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(thumbX, trackY + 2.5f), 6.5f, 6.5f), m_brushSolid.Get(), 1.0f);
     }
 
-    // 8. Live Rim Gradient Preview Capsule
+    // 8. Interactive Edge Lighting Blend Slider Capsule
+    const float blend = std::clamp(m_config->edgeBlend, 0.0f, 1.0f);
+    const float stop1 = 0.18f + 0.34f * blend;
+    const float stop2 = 0.45f + 0.40f * blend;
+
     m_brushSolid->SetColor(D2D1::ColorF(0.65f, 0.65f, 0.70f));
     m_renderTarget->DrawText(L"Edge Lighting Blend", 19, m_tfSmall.Get(), D2D1::RectF(24.0f, 514.0f, 250.0f, 530.0f), m_brushSolid.Get());
+
+    wchar_t blendBuf[16] = {};
+    swprintf_s(blendBuf, L"%d%%", static_cast<int>(blend * 100.0f + 0.5f));
+    m_brushSolid->SetColor(D2D1::ColorF(0.0f, 0.65f, 1.0f));
+    m_renderTarget->DrawText(blendBuf, static_cast<UINT32>(wcslen(blendBuf)), m_tfMono.Get(), D2D1::RectF(350.0f, 514.0f, 416.0f, 530.0f), m_brushSolid.Get());
 
     D2D1_ROUNDED_RECT prevCapsule = D2D1::RoundedRect(D2D1::RectF(24.0f, 530.0f, 416.0f, 554.0f), 12.0f, 12.0f);
 
@@ -1117,22 +1246,22 @@ void LightingStudioWindow::RenderPlasmaSection()
     if (isSol)
     {
         prevStops[0] = { 0.00f, FloatToD2DColor(m_config->solidColor) };
-        prevStops[1] = { 0.33f, FloatToD2DColor(m_config->solidColor) };
-        prevStops[2] = { 0.66f, FloatToD2DColor(m_config->solidColor) };
+        prevStops[1] = { stop1, FloatToD2DColor(m_config->solidColor) };
+        prevStops[2] = { stop2, FloatToD2DColor(m_config->solidColor) };
         prevStops[3] = { 1.00f, FloatToD2DColor(m_config->solidColor) };
     }
     else if (isMix)
     {
         prevStops[0] = { 0.00f, D2D1::ColorF(m_config->color2[0] * 0.35f, m_config->color2[1] * 0.35f, m_config->color2[2] * 0.35f, 1.0f) };
-        prevStops[1] = { 0.33f, FloatToD2DColor(m_config->color2) };
-        prevStops[2] = { 0.66f, FloatToD2DColor(m_config->color1) };
+        prevStops[1] = { stop1, FloatToD2DColor(m_config->color2) };
+        prevStops[2] = { stop2, FloatToD2DColor(m_config->color1) };
         prevStops[3] = { 1.00f, FloatToD2DColor(m_config->color3) };
     }
     else
     {
         prevStops[0] = { 0.00f, FloatToD2DColor(m_artworkPalette.deep) };
-        prevStops[1] = { 0.33f, FloatToD2DColor(m_artworkPalette.color2) };
-        prevStops[2] = { 0.66f, FloatToD2DColor(m_artworkPalette.hot) };
+        prevStops[1] = { stop1, FloatToD2DColor(m_artworkPalette.color2) };
+        prevStops[2] = { stop2, FloatToD2DColor(m_artworkPalette.hot) };
         prevStops[3] = { 1.00f, FloatToD2DColor(m_artworkPalette.color3) };
     }
 
@@ -1152,8 +1281,9 @@ void LightingStudioWindow::RenderPlasmaSection()
         m_renderTarget->FillRoundedRectangle(&prevCapsule, prevBrush.Get());
     }
 
-    D2D1_ROUNDED_RECT coreAura = D2D1::RoundedRect(D2D1::RectF(260.0f, 532.0f, 310.0f, 552.0f), 10.0f, 10.0f);
-    m_brushSolid->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.65f));
+    const float thumbCenter = 49.0f + blend * 342.0f;
+    D2D1_ROUNDED_RECT coreAura = D2D1::RoundedRect(D2D1::RectF(thumbCenter - 25.0f, 532.0f, thumbCenter + 25.0f, 552.0f), 10.0f, 10.0f);
+    m_brushSolid->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.72f));
     m_renderTarget->FillRoundedRectangle(&coreAura, m_brushSolid.Get());
 
     m_brushSolid->SetColor(D2D1::ColorF(0.35f, 0.35f, 0.40f, 0.8f));
@@ -1677,6 +1807,16 @@ void LightingStudioWindow::UpdateAppearanceSlider(int sliderIndex, float mouseX)
     InvalidateRect(m_hWnd, nullptr, FALSE);
 }
 
+void LightingStudioWindow::UpdateBlendSlider(float mouseX)
+{
+    if (!m_config) return;
+
+    m_config->edgeBlend = std::clamp((mouseX - 49.0f) / 342.0f, 0.0f, 1.0f);
+
+    NotifyChanged();
+    InvalidateRect(m_hWnd, nullptr, FALSE);
+}
+
 void LightingStudioWindow::SelectColorSlot(int index)
 {
     if (index >= 0 && index < 3)
@@ -1777,6 +1917,13 @@ void LightingStudioWindow::SelectLyricsMode(settings::LyricsStyle style, bool cl
 
 bool LightingStudioWindow::IsLeftColumnHandCursor(float x, float y) const
 {
+    if (m_providerMenuOpen)
+    {
+        const float kMenuB = 156.0f + static_cast<float>(1 + m_lyricsState.providers.size()) * 28.0f;
+        if (x >= 106.0f && x <= 412.0f && y >= 148.0f && y <= kMenuB) return true;
+    }
+    // Provider dropdown status row inside track info card
+    if (x >= 104.0f && x <= 408.0f && y >= 122.0f && y <= 148.0f) return true;
     // Master Lyrics toggle switch
     if (x >= 364.0f && x <= 416.0f && y >= 18.0f && y <= 42.0f) return true;
     // Lyrics Animation style chooser pill buttons
@@ -1813,6 +1960,7 @@ bool LightingStudioWindow::IsRightColumnHandCursor(float lx, float cy) const
             if (cy >= 310.0f && cy <= 330.0f && lx >= 95.0f && lx <= 345.0f) return true;
         }
         if (cy >= 368.0f && cy <= 496.0f && lx >= 32.0f && lx <= 408.0f) return true;
+        if (cy >= 528.0f && cy <= 556.0f && lx >= 24.0f && lx <= 416.0f) return true;
     }
     else if (m_currentSection == 1)
     {
@@ -1839,6 +1987,46 @@ bool LightingStudioWindow::IsRightColumnHandCursor(float lx, float cy) const
 bool LightingStudioWindow::HandleLeftColumnClick(float x, float y)
 {
     if (!m_config) return false;
+
+    if (m_providerMenuOpen)
+    {
+        const int itemCount = 1 + static_cast<int>(m_lyricsState.providers.size());
+        constexpr float kMenuL = 106.0f;
+        constexpr float kMenuR = 412.0f;
+        constexpr float kMenuT = 148.0f;
+        constexpr float kRowH = 28.0f;
+        const float kMenuB = kMenuT + 8.0f + static_cast<float>(itemCount) * kRowH;
+        if (x >= kMenuL && x <= kMenuR && y >= kMenuT && y <= kMenuB)
+        {
+            const int row = static_cast<int>((y - (kMenuT + 4.0f)) / kRowH);
+            if (row >= 0 && row < itemCount)
+            {
+                const std::string chosenId = (row == 0)
+                    ? std::string()
+                    : m_lyricsState.providers[static_cast<size_t>(row - 1)].id;
+                m_providerMenuOpen = false;
+                m_hoveredProviderIdx = -1;
+                if (m_onProviderSelected) m_onProviderSelected(chosenId);
+                InvalidateRect(m_hWnd, nullptr, FALSE);
+                return true;
+            }
+        }
+        m_providerMenuOpen = false;
+        m_hoveredProviderIdx = -1;
+        InvalidateRect(m_hWnd, nullptr, FALSE);
+        // If clicking the provider row itself, leave closed instead of immediately reopening.
+        if (x >= 104.0f && x <= 408.0f && y >= 122.0f && y <= 148.0f) return true;
+    }
+
+    // Provider dropdown toggle inside track info card
+    if (x >= 104.0f && x <= 408.0f && y >= 122.0f && y <= 148.0f)
+    {
+        m_providerMenuOpen = true;
+        m_hoveredProviderIdx = -1;
+        if (m_onProviderMenuOpened) m_onProviderMenuOpened();
+        InvalidateRect(m_hWnd, nullptr, FALSE);
+        return true;
+    }
 
     // Master Lyrics ON/OFF toggle
     if (x >= 364.0f && x <= 416.0f && y >= 18.0f && y <= 42.0f)
@@ -1943,6 +2131,13 @@ bool LightingStudioWindow::HandleRightColumnClick(float lx, float y)
             if (y >= 384.0f && y <= 408.0f)      { m_dragState = DragState::ThicknessSlider; UpdateAppearanceSlider(0, lx); return true; }
             else if (y >= 426.0f && y <= 450.0f) { m_dragState = DragState::GlowSlider;      UpdateAppearanceSlider(1, lx); return true; }
             else if (y >= 468.0f && y <= 492.0f) { m_dragState = DragState::SpeedSlider;     UpdateAppearanceSlider(2, lx); return true; }
+        }
+
+        if (lx >= 24.0f && lx <= 416.0f && y >= 528.0f && y <= 556.0f)
+        {
+            m_dragState = DragState::BlendSlider;
+            UpdateBlendSlider(lx);
+            return true;
         }
 
         if (y >= 566.0f && y <= 610.0f && lx >= 24.0f && lx <= 160.0f)
@@ -2053,6 +2248,13 @@ LRESULT LightingStudioWindow::HandleMessage(HWND hWnd, UINT uMsg, WPARAM wParam,
     case WM_KEYDOWN:
         if (wParam == VK_ESCAPE)
         {
+            if (m_providerMenuOpen)
+            {
+                m_providerMenuOpen = false;
+                m_hoveredProviderIdx = -1;
+                InvalidateRect(m_hWnd, nullptr, FALSE);
+                return 0;
+            }
             Hide();
             return 0;
         }
@@ -2120,9 +2322,21 @@ LRESULT LightingStudioWindow::HandleMessage(HWND hWnd, UINT uMsg, WPARAM wParam,
 
         SetCapture(hWnd);
 
-        bool handled = (x < RIGHT_COL_X)
-            ? HandleLeftColumnClick(x, y)
-            : HandleRightColumnClick(x - RIGHT_COL_X, y);
+        bool handled = false;
+        if (x < RIGHT_COL_X)
+        {
+            handled = HandleLeftColumnClick(x, y);
+        }
+        else
+        {
+            if (m_providerMenuOpen)
+            {
+                m_providerMenuOpen = false;
+                m_hoveredProviderIdx = -1;
+                InvalidateRect(m_hWnd, nullptr, FALSE);
+            }
+            handled = HandleRightColumnClick(x - RIGHT_COL_X, y);
+        }
         if (handled)
         {
             return 0;
@@ -2182,6 +2396,27 @@ LRESULT LightingStudioWindow::HandleMessage(HWND hWnd, UINT uMsg, WPARAM wParam,
         {
             UpdateAppearanceSlider(2, lx);
             return 0;
+        }
+        else if (m_dragState == DragState::BlendSlider)
+        {
+            UpdateBlendSlider(lx);
+            return 0;
+        }
+        if (m_providerMenuOpen)
+        {
+            const int itemCount = 1 + static_cast<int>(m_lyricsState.providers.size());
+            const float kMenuB = 156.0f + static_cast<float>(itemCount) * 28.0f;
+            int newHover = -1;
+            if (x >= 106.0f && x <= 412.0f && y >= 152.0f && y < kMenuB - 4.0f)
+            {
+                newHover = static_cast<int>((y - 152.0f) / 28.0f);
+                if (newHover < 0 || newHover >= itemCount) newHover = -1;
+            }
+            if (newHover != m_hoveredProviderIdx)
+            {
+                m_hoveredProviderIdx = newHover;
+                InvalidateRect(m_hWnd, nullptr, FALSE);
+            }
         }
         return 0;
     }
