@@ -4,6 +4,7 @@
 //! Provides an explicitly versioned, panic-contained, thread-safe C ABI boundary between the
 //! C++20 host application and the native Rust `halo-lyrics` retrieval, clock, and sync engine.
 
+use std::collections::HashMap;
 use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,8 +23,8 @@ use halo_lyrics::gpu_resources::{
     ArtworkPixelFormat, ArtworkSubmission, MAX_ARTWORK_DIM, MAX_ARTWORK_TEXTURE_BYTES,
     checked_bgra_byte_len,
 };
-use halo_lyrics::matching::TrackQuery;
-use halo_lyrics::model::LyricsDocument;
+use halo_lyrics::matching::{TrackQuery, is_better_document};
+use halo_lyrics::model::{LyricsDocument, SyncQuality};
 use halo_lyrics::overlay::{
     AudioBeatSnapshot as OverlayAudioBeatSnapshot, GpuFaultInjection, LyricsRenderStyle,
     OverlayDiagnosticsSnapshot, OverlaySourceState,
@@ -33,7 +34,9 @@ use halo_lyrics::provider::adapters::LastWaveProvider;
 use halo_lyrics::provider::orchestrator::{
     FetchEvent, LyricsOrchestrator, OrchestratorConfig, OrchestratorStats, RequestOutcome,
 };
-use halo_lyrics::provider::{build_default_http_client, default_providers};
+use halo_lyrics::provider::{
+    ProviderError, ProviderId, build_default_http_client, default_providers,
+};
 use halo_lyrics::style_renderer::MirageStyleSelection;
 use halo_lyrics::sync::SyncEngine;
 use tokio::sync::watch;
@@ -41,7 +44,7 @@ use tokio::sync::watch;
 /// ABI major version (incremented on breaking layout or signature changes).
 pub const HALO_BRIDGE_ABI_VERSION_MAJOR: u32 = 1;
 /// ABI minor version (incremented on backwards-compatible additions).
-pub const HALO_BRIDGE_ABI_VERSION_MINOR: u32 = 7;
+pub const HALO_BRIDGE_ABI_VERSION_MINOR: u32 = 8;
 /// Packed ABI version: `(MAJOR << 16) | MINOR`.
 pub const HALO_BRIDGE_ABI_VERSION: u32 =
     (HALO_BRIDGE_ABI_VERSION_MAJOR << 16) | HALO_BRIDGE_ABI_VERSION_MINOR;
@@ -588,15 +591,69 @@ impl StoredSnapshot {
     }
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct HaloProviderEntry {
+    pub provider_id: [u8; 24],
+    pub availability: i32,
+    pub sync_quality: i32,
+    pub is_active: u8,
+    pub is_preferred: u8,
+    pub reserved: [u8; 6],
+}
+
+const HALO_PROVIDER_IDLE: i32 = 0;
+const HALO_PROVIDER_LOADING: i32 = 1;
+const HALO_PROVIDER_AVAILABLE: i32 = 2;
+const HALO_PROVIDER_INSTRUMENTAL: i32 = 3;
+const HALO_PROVIDER_UNAVAILABLE: i32 = 4;
+
+const ROSTER_PROVIDERS: [ProviderId; 6] = [
+    ProviderId::LastWave,
+    ProviderId::LrcRed,
+    ProviderId::LyricsPlus,
+    ProviderId::BetterLyrics,
+    ProviderId::Lrclib,
+    ProviderId::Kugou,
+];
+
+fn parse_provider_id(id: &str) -> Option<ProviderId> {
+    ROSTER_PROVIDERS.into_iter().find(|p| p.as_str() == id)
+}
+
+#[derive(Clone)]
+struct ProviderCacheEntry {
+    availability: i32,
+    sync_quality: i32,
+    doc: Option<Arc<LyricsDocument>>,
+    from_cache: bool,
+}
+
+#[derive(Clone)]
+enum LookupKind {
+    AutoResolve,
+    FetchSingle(ProviderId),
+}
+
 #[derive(Clone)]
 struct PendingLookup {
     generation: u64,
     query: TrackQuery,
     offline_mode: bool,
+    kind: LookupKind,
+}
+
+#[derive(Clone)]
+struct PendingProbe {
+    generation: u64,
+    query: TrackQuery,
+    skip_ids: Vec<ProviderId>,
+    offline_mode: bool,
 }
 
 struct WorkerHandle {
     lookup_tx: watch::Sender<Option<PendingLookup>>,
+    probe_tx: watch::Sender<Option<PendingProbe>>,
     shutdown_tx: watch::Sender<bool>,
     join_handle: Option<JoinHandle<()>>,
 }
@@ -608,6 +665,7 @@ impl WorkerHandle {
         stats: Arc<OrchestratorStats>,
     ) -> Self {
         let (lookup_tx, mut lookup_rx) = watch::channel::<Option<PendingLookup>>(None);
+        let (probe_tx, mut probe_rx) = watch::channel::<Option<PendingProbe>>(None);
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let join_handle = thread::Builder::new()
@@ -621,14 +679,82 @@ impl WorkerHandle {
                 };
 
                 rt.block_on(async move {
-                    let mut orchestrator: Option<LyricsOrchestrator> = None;
+                    let mut orchestrator: Option<Arc<LyricsOrchestrator>> = None;
+                    let mut active_probe: Option<(
+                        watch::Sender<bool>,
+                        tokio::task::JoinHandle<()>,
+                    )> = None;
+
+                    let ensure_orch =
+                        |slot: &mut Option<Arc<LyricsOrchestrator>>| -> Arc<LyricsOrchestrator> {
+                            slot.get_or_insert_with(|| {
+                                let cache = match LyricsCache::default_persistent_path() {
+                                    Some(path) => Arc::new(LyricsCache::open(path)),
+                                    None => Arc::new(LyricsCache::memory_only()),
+                                };
+                                let providers = build_default_http_client(Duration::from_secs(6))
+                                    .map(default_providers)
+                                    .unwrap_or_default();
+                                Arc::new(LyricsOrchestrator::new(
+                                    providers,
+                                    cache,
+                                    OrchestratorConfig::default(),
+                                ))
+                            })
+                            .clone()
+                        };
 
                     loop {
                         // Coalesced single-slot watch: shutdown always wins immediately (`biased;`).
                         tokio::select! {
                             biased;
                             _ = shutdown_rx.changed(), if *shutdown_rx.borrow() => {
+                                if let Some((tx, h)) = active_probe.take() {
+                                    let _ = tx.send(true);
+                                    h.abort();
+                                }
                                 break;
+                            }
+                            res = probe_rx.changed() => {
+                                if res.is_err() {
+                                    break;
+                                }
+                                let Some(probe) = probe_rx.borrow_and_update().clone() else {
+                                    continue;
+                                };
+                                if let Some((tx, h)) = active_probe.take() {
+                                    let _ = tx.send(true);
+                                    h.abort();
+                                }
+                                if active_generation.load(Ordering::Acquire) != probe.generation {
+                                    continue;
+                                }
+                                let orch_arc = ensure_orch(&mut orchestrator);
+                                let (p_cancel_tx, p_cancel_rx) = watch::channel(false);
+                                let active_clone = active_generation.clone();
+                                let handle = tokio::spawn(async move {
+                                    orch_arc
+                                        .probe_providers_for_generation(
+                                            probe.query,
+                                            probe.skip_ids,
+                                            probe.generation,
+                                            active_clone,
+                                            p_cancel_rx,
+                                            probe.offline_mode,
+                                            |pid, result| {
+                                                apply_provider_result(
+                                                    init_epoch,
+                                                    probe.generation,
+                                                    pid,
+                                                    result,
+                                                    false,
+                                                );
+                                            },
+                                        )
+                                        .await;
+                                });
+                                active_probe = Some((p_cancel_tx, handle));
+                                continue;
                             }
                             res = lookup_rx.changed() => {
                                 if res.is_err() {
@@ -649,46 +775,64 @@ impl WorkerHandle {
                             continue;
                         }
 
-                        let orch = orchestrator.get_or_insert_with(|| {
-                            let cache = match LyricsCache::default_persistent_path() {
-                                Some(path) => Arc::new(LyricsCache::open(path)),
-                                None => Arc::new(LyricsCache::memory_only()),
-                            };
-                            let providers = build_default_http_client(Duration::from_secs(6))
-                                .map(default_providers)
-                                .unwrap_or_default();
-                            LyricsOrchestrator::new(providers, cache, OrchestratorConfig::default())
-                        });
-
+                        let orch_arc = ensure_orch(&mut orchestrator);
                         let (req_cancel_tx, req_cancel_rx) = watch::channel(false);
-                        let orch_ref: &LyricsOrchestrator = orch;
+                        let orch_ref: &LyricsOrchestrator = &orch_arc;
                         let active_clone = active_generation.clone();
                         let mut shut_clone = shutdown_rx.clone();
                         let mut lookup_interrupt = lookup_rx.clone();
 
-                        tokio::pin! {
-                            let resolve_fut = orch_ref.resolve_for_generation(
-                                pending.query,
-                                pending.generation,
-                                active_clone,
-                                req_cancel_rx,
-                                pending.offline_mode,
-                                false,
-                                |ev| apply_fetch_event(init_epoch, ev),
-                            );
-                        }
-
-                        loop {
-                            tokio::select! {
-                                biased;
-                                _ = shut_clone.changed(), if *shut_clone.borrow() => {
-                                    let _ = req_cancel_tx.send(true);
-                                    break;
+                        match pending.kind {
+                            LookupKind::AutoResolve => {
+                                tokio::pin! {
+                                    let resolve_fut = orch_ref.resolve_for_generation(
+                                        pending.query,
+                                        pending.generation,
+                                        active_clone,
+                                        req_cancel_rx,
+                                        pending.offline_mode,
+                                        false,
+                                        |ev| apply_fetch_event(init_epoch, ev),
+                                    );
                                 }
-                                _ = &mut resolve_fut => break,
-                                changed = lookup_interrupt.changed() => {
-                                    if changed.is_ok() {
-                                        let _ = req_cancel_tx.send(true);
+                                loop {
+                                    tokio::select! {
+                                        biased;
+                                        _ = shut_clone.changed(), if *shut_clone.borrow() => {
+                                            let _ = req_cancel_tx.send(true);
+                                            break;
+                                        }
+                                        _ = &mut resolve_fut => break,
+                                        changed = lookup_interrupt.changed() => {
+                                            if changed.is_ok() {
+                                                let _ = req_cancel_tx.send(true);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            LookupKind::FetchSingle(pid) => {
+                                tokio::pin! {
+                                    let single_fut = orch_ref.fetch_single_provider(
+                                        pid,
+                                        &pending.query,
+                                        pending.offline_mode,
+                                    );
+                                }
+                                tokio::select! {
+                                    biased;
+                                    _ = shut_clone.changed(), if *shut_clone.borrow() => {}
+                                    res = &mut single_fut => {
+                                        apply_provider_result(
+                                            init_epoch,
+                                            pending.generation,
+                                            pid,
+                                            res,
+                                            true,
+                                        );
+                                    }
+                                    changed = lookup_interrupt.changed() => {
+                                        let _ = changed;
                                     }
                                 }
                             }
@@ -725,6 +869,7 @@ impl WorkerHandle {
 
         Self {
             lookup_tx,
+            probe_tx,
             shutdown_tx,
             join_handle,
         }
@@ -741,6 +886,9 @@ struct BridgeState {
     session_change_count: u64,
     seek_discontinuity_count: u64,
     offline_mode: bool,
+    preferred_provider: Option<String>,
+    last_query: Option<TrackQuery>,
+    provider_entries: HashMap<String, ProviderCacheEntry>,
     lyrics_status: HaloLyricsStatus,
     cache_hit: bool,
     active_generation: Arc<AtomicU64>,
@@ -773,6 +921,9 @@ impl BridgeState {
             session_change_count: 0,
             seek_discontinuity_count: 0,
             offline_mode: false,
+            preferred_provider: None,
+            last_query: None,
+            provider_entries: HashMap::new(),
             lyrics_status: HaloLyricsStatus::Idle,
             cache_hit: false,
             active_generation,
@@ -934,12 +1085,112 @@ fn apply_fetch_event(expected_epoch: u64, event: FetchEvent) {
     notify_mailbox.0.notify_sync_changed(notify_mailbox.1);
 }
 
+fn apply_provider_result(
+    expected_epoch: u64,
+    generation: u64,
+    provider_id: ProviderId,
+    result: Result<LyricsDocument, ProviderError>,
+    explicit_selection: bool,
+) {
+    let mut notify_mailbox: Option<(Arc<OverlayMailbox>, u64)> = None;
+    {
+        let Ok(mut guard) = BRIDGE_STATE.lock() else {
+            return;
+        };
+        let Some(state) = guard.as_mut() else {
+            return;
+        };
+        if state.init_epoch != expected_epoch
+            || state.active_generation.load(Ordering::Acquire) != generation
+        {
+            return;
+        }
+        let pid_str = provider_id.as_str();
+        match result {
+            Ok(doc) if !doc.is_empty() => {
+                let arc_doc = Arc::new(doc);
+                let avail = if arc_doc.instrumental {
+                    HALO_PROVIDER_INSTRUMENTAL
+                } else {
+                    HALO_PROVIDER_AVAILABLE
+                };
+                state.provider_entries.insert(
+                    pid_str.to_owned(),
+                    ProviderCacheEntry {
+                        availability: avail,
+                        sync_quality: arc_doc.sync_quality as i32,
+                        doc: Some(arc_doc.clone()),
+                        from_cache: false,
+                    },
+                );
+                let should_install = match state.preferred_provider.as_deref() {
+                    Some(pref) => pref == pid_str,
+                    None => {
+                        explicit_selection
+                            || state.document_generation != generation
+                            || state
+                                .sync_engine
+                                .document()
+                                .is_none_or(|cur| is_better_document(&arc_doc, cur))
+                    }
+                };
+                if should_install {
+                    install_lyrics_document(state, generation, arc_doc, false);
+                    notify_mailbox = Some((state.mailbox.clone(), generation));
+                }
+            }
+            _ => {
+                state.provider_entries.insert(
+                    pid_str.to_owned(),
+                    ProviderCacheEntry {
+                        availability: HALO_PROVIDER_UNAVAILABLE,
+                        sync_quality: SyncQuality::None as i32,
+                        doc: None,
+                        from_cache: false,
+                    },
+                );
+                if explicit_selection && state.preferred_provider.as_deref() == Some(pid_str) {
+                    state.document_generation = 0;
+                    state.sync_engine.clear();
+                    state.cache_hit = false;
+                    state.lyrics_status = HaloLyricsStatus::NotFound;
+                    notify_mailbox = Some((state.mailbox.clone(), generation));
+                }
+            }
+        }
+    }
+    if let Some((mb, g)) = notify_mailbox {
+        mb.notify_sync_changed(g);
+    }
+}
+
 fn install_lyrics_document(
     state: &mut BridgeState,
     generation: u64,
     doc: Arc<LyricsDocument>,
     cache_hit: bool,
 ) {
+    let avail = if doc.instrumental {
+        HALO_PROVIDER_INSTRUMENTAL
+    } else {
+        HALO_PROVIDER_AVAILABLE
+    };
+    state.provider_entries.insert(
+        doc.provider_id.clone(),
+        ProviderCacheEntry {
+            availability: avail,
+            sync_quality: doc.sync_quality as i32,
+            doc: Some(doc.clone()),
+            from_cache: cache_hit,
+        },
+    );
+    if let Some(pref) = state.preferred_provider.as_deref()
+        && pref != doc.provider_id
+        && state.document_generation == generation
+    {
+        // Keep the user's explicit provider active when an auto/background result arrives.
+        return;
+    }
     state.document_generation = generation;
     state.doc_revision = state.doc_revision.saturating_add(1);
     state.cache_hit = cache_hit;
@@ -1306,6 +1557,8 @@ pub unsafe extern "C" fn halo_bridge_submit_snapshot(snapshot: *const HaloPlayba
                 .active_generation
                 .store(effective_gen, Ordering::Release);
             state.document_generation = 0;
+            state.last_query = None;
+            state.provider_entries.clear();
             state.sync_engine.clear();
             state.lyrics_status = HaloLyricsStatus::Idle;
             state.cache_hit = false;
@@ -1314,6 +1567,7 @@ pub unsafe extern "C" fn halo_bridge_submit_snapshot(snapshot: *const HaloPlayba
                 .active_generation
                 .store(effective_gen, Ordering::Release);
             state.document_generation = 0;
+            state.provider_entries.clear();
             state.sync_engine.clear();
             state.cache_hit = false;
 
@@ -1329,14 +1583,21 @@ pub unsafe extern "C" fn halo_bridge_submit_snapshot(snapshot: *const HaloPlayba
             query.session_id =
                 (!state.latest.session_id.is_empty()).then(|| state.latest.session_id.clone());
             query.track_generation = effective_gen;
+            state.last_query = Some(query.clone());
 
             if !query.title.trim().is_empty() {
                 state.lyrics_status = HaloLyricsStatus::Loading;
+                let kind = state
+                    .preferred_provider
+                    .as_deref()
+                    .and_then(parse_provider_id)
+                    .map_or(LookupKind::AutoResolve, LookupKind::FetchSingle);
                 if let Some(worker) = state.worker.as_ref() {
                     let _ = worker.lookup_tx.send(Some(PendingLookup {
                         generation: effective_gen,
                         query,
                         offline_mode: state.offline_mode,
+                        kind,
                     }));
                 }
             } else {
@@ -2137,6 +2398,244 @@ pub unsafe extern "C" fn halo_bridge_get_mirage_diagnostics(
             Err(_) => return HaloBridgeStatus::Poisoned,
         };
         *out = HaloMirageDiagnostics::from_snapshot(&mailbox.diagnostics());
+        HaloBridgeStatus::Ok
+    })
+}
+
+/// Copies the canonical lyrics provider roster and current track availability into `out_entries`.
+///
+/// # Safety
+/// If `out_entries` is non-null, it must be writable for at least `max_entries` items.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn halo_bridge_get_provider_roster(
+    out_entries: *mut HaloProviderEntry,
+    max_entries: usize,
+    out_count: *mut usize,
+    out_is_auto: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        if out_count.is_null() {
+            return HaloBridgeStatus::NullPointer;
+        }
+        let guard = match BRIDGE_STATE.lock() {
+            Ok(g) => g,
+            Err(_) => return HaloBridgeStatus::Poisoned,
+        };
+        let Some(state) = guard.as_ref() else {
+            return HaloBridgeStatus::NotInitialized;
+        };
+        // SAFETY: Validated non-null output pointer.
+        unsafe { *out_count = ROSTER_PROVIDERS.len() };
+        if !out_is_auto.is_null() {
+            // SAFETY: Non-null optional caller pointer.
+            unsafe { *out_is_auto = u8::from(state.preferred_provider.is_none()) };
+        }
+        if out_entries.is_null() || max_entries == 0 {
+            return HaloBridgeStatus::Ok;
+        }
+        let active_pid = state
+            .sync_engine
+            .document()
+            .map(|d| d.provider_id.as_str())
+            .unwrap_or("");
+        let pref_pid = state.preferred_provider.as_deref().unwrap_or("");
+        let count = ROSTER_PROVIDERS.len().min(max_entries);
+        // SAFETY: Caller guarantees `out_entries` is writable for `max_entries` elements.
+        let dst = unsafe { std::slice::from_raw_parts_mut(out_entries, count) };
+        for (i, pid) in ROSTER_PROVIDERS.iter().take(count).enumerate() {
+            let id_str = pid.as_str();
+            let mut id_buf = [0u8; 24];
+            let n = id_str.len().min(23);
+            id_buf[..n].copy_from_slice(&id_str.as_bytes()[..n]);
+            let (availability, sync_quality) = state
+                .provider_entries
+                .get(id_str)
+                .map_or((HALO_PROVIDER_IDLE, SyncQuality::None as i32), |e| {
+                    (e.availability, e.sync_quality)
+                });
+            dst[i] = HaloProviderEntry {
+                provider_id: id_buf,
+                availability,
+                sync_quality,
+                is_active: u8::from(active_pid == id_str),
+                is_preferred: u8::from(!pref_pid.is_empty() && pref_pid == id_str),
+                reserved: [0u8; 6],
+            };
+        }
+        HaloBridgeStatus::Ok
+    })
+}
+
+/// Switches the preferred lyrics provider (empty slice selects `Auto` best-available mode).
+///
+/// # Safety
+/// `provider_id.ptr` must be valid for `provider_id.len` bytes if `len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn halo_bridge_set_preferred_provider(provider_id: HaloUtf8Slice) -> i32 {
+    ffi_guard(|| {
+        // SAFETY: Bounded UTF-8 read for synchronous FFI call duration.
+        let id_str = match unsafe { read_utf8_slice_bounded(provider_id, 64) } {
+            Ok(s) => s.trim(),
+            Err(e) => return e,
+        };
+        let selected = if id_str.is_empty() {
+            None
+        } else {
+            let Some(pid) = parse_provider_id(id_str) else {
+                return HaloBridgeStatus::InvalidArgument;
+            };
+            Some(pid)
+        };
+
+        let notify_mailbox = {
+            let mut guard = match BRIDGE_STATE.lock() {
+                Ok(g) => g,
+                Err(_) => return HaloBridgeStatus::Poisoned,
+            };
+            let Some(state) = guard.as_mut() else {
+                return HaloBridgeStatus::NotInitialized;
+            };
+            let active_gen = state.active_generation.load(Ordering::Acquire);
+            state.preferred_provider = selected.map(|p| p.as_str().to_owned());
+
+            match selected {
+                None => {
+                    let best = state
+                        .provider_entries
+                        .values()
+                        .filter_map(|e| e.doc.as_ref().map(|d| (d, e.from_cache)))
+                        .max_by(|a, b| {
+                            if is_better_document(a.0, b.0) {
+                                std::cmp::Ordering::Greater
+                            } else if is_better_document(b.0, a.0) {
+                                std::cmp::Ordering::Less
+                            } else {
+                                std::cmp::Ordering::Equal
+                            }
+                        })
+                        .map(|(d, c)| (d.clone(), c));
+                    if let Some((doc, from_cache)) = best {
+                        install_lyrics_document(state, active_gen, doc, from_cache);
+                    } else if let Some(q) = state.last_query.clone()
+                        && !q.title.trim().is_empty()
+                    {
+                        state.lyrics_status = HaloLyricsStatus::Loading;
+                        if let Some(worker) = state.worker.as_ref() {
+                            let _ = worker.lookup_tx.send(Some(PendingLookup {
+                                generation: active_gen,
+                                query: q,
+                                offline_mode: state.offline_mode,
+                                kind: LookupKind::AutoResolve,
+                            }));
+                        }
+                    }
+                }
+                Some(pid) => {
+                    let key = pid.as_str().to_owned();
+                    let cached = state
+                        .provider_entries
+                        .get(&key)
+                        .and_then(|e| e.doc.clone().map(|d| (d, e.from_cache)));
+                    if let Some((doc, from_cache)) = cached {
+                        install_lyrics_document(state, active_gen, doc, from_cache);
+                    } else if state
+                        .provider_entries
+                        .get(&key)
+                        .is_some_and(|e| e.availability == HALO_PROVIDER_UNAVAILABLE)
+                    {
+                        state.document_generation = 0;
+                        state.sync_engine.clear();
+                        state.cache_hit = false;
+                        state.lyrics_status = HaloLyricsStatus::NotFound;
+                    } else if let Some(q) = state.last_query.clone()
+                        && !q.title.trim().is_empty()
+                    {
+                        state.provider_entries.insert(
+                            key,
+                            ProviderCacheEntry {
+                                availability: HALO_PROVIDER_LOADING,
+                                sync_quality: SyncQuality::None as i32,
+                                doc: None,
+                                from_cache: false,
+                            },
+                        );
+                        state.lyrics_status = HaloLyricsStatus::Loading;
+                        if let Some(worker) = state.worker.as_ref() {
+                            let _ = worker.lookup_tx.send(Some(PendingLookup {
+                                generation: active_gen,
+                                query: q,
+                                offline_mode: state.offline_mode,
+                                kind: LookupKind::FetchSingle(pid),
+                            }));
+                        }
+                    }
+                }
+            }
+            (state.mailbox.clone(), active_gen)
+        };
+        notify_mailbox.0.notify_sync_changed(notify_mailbox.1);
+        HaloBridgeStatus::Ok
+    })
+}
+
+/// Triggers a non-disruptive background probe of uncached roster providers for the active track.
+#[unsafe(no_mangle)]
+pub extern "C" fn halo_bridge_probe_lyrics_providers() -> i32 {
+    ffi_guard(|| {
+        let mut guard = match BRIDGE_STATE.lock() {
+            Ok(g) => g,
+            Err(_) => return HaloBridgeStatus::Poisoned,
+        };
+        let Some(state) = guard.as_mut() else {
+            return HaloBridgeStatus::NotInitialized;
+        };
+        if state.offline_mode {
+            return HaloBridgeStatus::Ok;
+        }
+        let Some(query) = state.last_query.clone() else {
+            return HaloBridgeStatus::Ok;
+        };
+        if query.title.trim().is_empty() {
+            return HaloBridgeStatus::Ok;
+        }
+        let active_gen = state.active_generation.load(Ordering::Acquire);
+        let mut skip_ids = Vec::new();
+        for pid in ROSTER_PROVIDERS {
+            let key = pid.as_str();
+            let settled_or_loading = state.provider_entries.get(key).is_some_and(|e| {
+                matches!(
+                    e.availability,
+                    HALO_PROVIDER_AVAILABLE
+                        | HALO_PROVIDER_INSTRUMENTAL
+                        | HALO_PROVIDER_UNAVAILABLE
+                        | HALO_PROVIDER_LOADING
+                )
+            });
+            if settled_or_loading {
+                skip_ids.push(pid);
+            } else {
+                state.provider_entries.insert(
+                    key.to_owned(),
+                    ProviderCacheEntry {
+                        availability: HALO_PROVIDER_LOADING,
+                        sync_quality: SyncQuality::None as i32,
+                        doc: None,
+                        from_cache: false,
+                    },
+                );
+            }
+        }
+        if skip_ids.len() == ROSTER_PROVIDERS.len() {
+            return HaloBridgeStatus::Ok;
+        }
+        if let Some(worker) = state.worker.as_ref() {
+            let _ = worker.probe_tx.send(Some(PendingProbe {
+                generation: active_gen,
+                query,
+                skip_ids,
+                offline_mode: state.offline_mode,
+            }));
+        }
         HaloBridgeStatus::Ok
     })
 }
@@ -3172,6 +3671,128 @@ mod tests {
                 eval_restart.effective_position_ms
             );
         }
+
+        assert_eq!(halo_bridge_shutdown(), HaloBridgeStatus::Ok as i32);
+    }
+
+    #[test]
+    fn provider_roster_selection_and_auto_switching() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let _ = halo_bridge_shutdown();
+        assert_eq!(
+            halo_bridge_init(HALO_BRIDGE_ABI_VERSION),
+            HaloBridgeStatus::Ok as i32
+        );
+        assert_eq!(halo_bridge_set_offline_mode(1), HaloBridgeStatus::Ok as i32);
+
+        let now = monotonic_now_ns();
+        let mut snap = base_snapshot(1);
+        snap.track_generation = 700;
+        snap.observed_monotonic_ns = now;
+        snap.position_anchor_monotonic_ns = now;
+        assert_eq!(
+            // SAFETY: Valid stack snapshot reference.
+            unsafe { halo_bridge_submit_snapshot(&snap) },
+            HaloBridgeStatus::Ok as i32
+        );
+
+        let line_lrc = "[00:01.00]Line synced text";
+        let word_lrc = "[00:01.00]<00:01.00>Word <00:01.50>synced <00:02.00>text";
+        assert_eq!(
+            // SAFETY: Valid UTF-8 slices for synchronous call.
+            unsafe {
+                halo_bridge_submit_synthetic_lyrics(
+                    700,
+                    2,
+                    make_slice("lrclib"),
+                    make_slice(line_lrc),
+                )
+            },
+            HaloBridgeStatus::Ok as i32
+        );
+        assert_eq!(
+            // SAFETY: Valid UTF-8 slices for synchronous call.
+            unsafe {
+                halo_bridge_submit_synthetic_lyrics(
+                    700,
+                    2,
+                    make_slice("lastwave"),
+                    make_slice(word_lrc),
+                )
+            },
+            HaloBridgeStatus::Ok as i32
+        );
+
+        let mut entries = [HaloProviderEntry {
+            provider_id: [0u8; 24],
+            availability: 0,
+            sync_quality: 0,
+            is_active: 0,
+            is_preferred: 0,
+            reserved: [0u8; 6],
+        }; 6];
+        let mut count = 0usize;
+        let mut is_auto = 0u8;
+        assert_eq!(
+            // SAFETY: Writable array for 6 entries and valid scalar output pointers.
+            unsafe {
+                halo_bridge_get_provider_roster(entries.as_mut_ptr(), 6, &mut count, &mut is_auto)
+            },
+            HaloBridgeStatus::Ok as i32
+        );
+        assert_eq!(count, 6);
+        assert_eq!(is_auto, 1);
+
+        // Unknown provider ID rejects cleanly.
+        assert_eq!(
+            // SAFETY: Valid UTF-8 slice.
+            unsafe { halo_bridge_set_preferred_provider(make_slice("not_a_provider")) },
+            HaloBridgeStatus::InvalidArgument as i32
+        );
+
+        // Switching to cached `lrclib` activates line-synced LRCLIB immediately.
+        assert_eq!(
+            // SAFETY: Valid UTF-8 slice.
+            unsafe { halo_bridge_set_preferred_provider(make_slice("lrclib")) },
+            HaloBridgeStatus::Ok as i32
+        );
+        assert_eq!(
+            // SAFETY: Writable array for 6 entries.
+            unsafe {
+                halo_bridge_get_provider_roster(entries.as_mut_ptr(), 6, &mut count, &mut is_auto)
+            },
+            HaloBridgeStatus::Ok as i32
+        );
+        assert_eq!(is_auto, 0);
+        let lrclib_entry = entries
+            .iter()
+            .find(|e| e.provider_id.starts_with(b"lrclib\0"))
+            .unwrap();
+        assert_eq!(lrclib_entry.is_active, 1);
+        assert_eq!(lrclib_entry.is_preferred, 1);
+        assert_eq!(lrclib_entry.availability, HALO_PROVIDER_AVAILABLE);
+        assert_eq!(lrclib_entry.sync_quality, SyncQuality::Line as i32);
+
+        // Switching back to Auto restores best available (word-synced `lastwave`).
+        assert_eq!(
+            // SAFETY: Valid empty slice.
+            unsafe { halo_bridge_set_preferred_provider(make_slice("")) },
+            HaloBridgeStatus::Ok as i32
+        );
+        assert_eq!(
+            // SAFETY: Writable array for 6 entries.
+            unsafe {
+                halo_bridge_get_provider_roster(entries.as_mut_ptr(), 6, &mut count, &mut is_auto)
+            },
+            HaloBridgeStatus::Ok as i32
+        );
+        assert_eq!(is_auto, 1);
+        let lw_entry = entries
+            .iter()
+            .find(|e| e.provider_id.starts_with(b"lastwave\0"))
+            .unwrap();
+        assert_eq!(lw_entry.is_active, 1);
+        assert_eq!(lw_entry.sync_quality, SyncQuality::Word as i32);
 
         assert_eq!(halo_bridge_shutdown(), HaloBridgeStatus::Ok as i32);
     }
