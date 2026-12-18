@@ -205,6 +205,7 @@ struct LightingConfig
     float thickness      = 1.0f; // [0.2x, 3.0x], default 1.0
     float glowIntensity  = 1.0f; // [0.2x, 3.0x], default 1.0
     float animationSpeed = 1.0f; // [0.2x, 3.0x], default 1.0
+    float edgeBlend      = 0.50f; // [0.0, 1.0], default 0.50 (Edge Lighting color gradient balance)
 
     // Master toggles and Lyrics Studio configuration
     bool        edgeLightingEnabled   = true;
@@ -291,6 +292,15 @@ struct LightingConfig
         loadFloatPercent(L"AnimationSpeed", animationSpeed);
 
         dwSize = sizeof(dwVal);
+        if (RegQueryValueExW(hKey, L"EdgeBlend", nullptr, &dwType, reinterpret_cast<LPBYTE>(&dwVal), &dwSize) == ERROR_SUCCESS)
+        {
+            if (dwVal <= 100)
+            {
+                edgeBlend = static_cast<float>(dwVal) / 100.0f;
+            }
+        }
+
+        dwSize = sizeof(dwVal);
         if (RegQueryValueExW(hKey, L"EdgeLightingEnabled", nullptr, &dwType, reinterpret_cast<LPBYTE>(&dwVal), &dwSize) == ERROR_SUCCESS)
         {
             edgeLightingEnabled = (dwVal != 0);
@@ -372,6 +382,9 @@ struct LightingConfig
         saveFloatPercent(L"Thickness", thickness);
         saveFloatPercent(L"GlowIntensity", glowIntensity);
         saveFloatPercent(L"AnimationSpeed", animationSpeed);
+
+        DWORD dwBlend = static_cast<DWORD>(std::clamp(edgeBlend * 100.0f + 0.5f, 0.0f, 100.0f));
+        RegSetValueExW(hKey, L"EdgeBlend", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dwBlend), sizeof(dwBlend));
 
         DWORD dwEdge = edgeLightingEnabled ? 1u : 0u;
         RegSetValueExW(hKey, L"EdgeLightingEnabled", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dwEdge), sizeof(dwEdge));
