@@ -119,6 +119,105 @@ impl LyricsOrchestrator {
         &self.stats
     }
 
+    /// Returns the provider IDs configured on this orchestrator in priority order.
+    pub fn provider_ids(&self) -> Vec<ProviderId> {
+        self.providers.iter().map(|p| p.id()).collect()
+    }
+
+    /// Fetches lyrics directly from a single configured provider with timeout & health tracking.
+    pub async fn fetch_single_provider(
+        &self,
+        provider_id: ProviderId,
+        query: &TrackQuery,
+        offline_mode: bool,
+    ) -> Result<LyricsDocument, ProviderError> {
+        if offline_mode {
+            return Err(ProviderError::CooldownActive);
+        }
+        let Some(provider) = self.providers.iter().find(|p| p.id() == provider_id) else {
+            return Err(ProviderError::NotFound);
+        };
+        let res = tokio::time::timeout(self.config.per_provider_timeout, provider.fetch(query))
+            .await
+            .unwrap_or(Err(ProviderError::Timeout));
+        match &res {
+            Ok(_) => self.health.record_success(provider_id),
+            Err(ProviderError::NotFound) => self.health.record_not_found(provider_id),
+            Err(err) => self.health.record_error(provider_id, err, Instant::now()),
+        }
+        res
+    }
+
+    /// Non-disruptively probes all configured providers not in `skip_ids` to populate availability.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn probe_providers_for_generation<F>(
+        &self,
+        query: TrackQuery,
+        skip_ids: Vec<ProviderId>,
+        expected_generation: u64,
+        active_generation: Arc<AtomicU64>,
+        cancel_rx: watch::Receiver<bool>,
+        offline_mode: bool,
+        mut on_result: F,
+    ) where
+        F: FnMut(ProviderId, Result<LyricsDocument, ProviderError>) + Send,
+    {
+        if offline_mode || query.title.trim().is_empty() {
+            return;
+        }
+        let sem = Arc::new(Semaphore::new(self.config.max_concurrent_requests.max(1)));
+        let mut join_set: JoinSet<(ProviderId, Result<LyricsDocument, ProviderError>)> =
+            JoinSet::new();
+
+        for provider in &self.providers {
+            let pid = provider.id();
+            if skip_ids.contains(&pid) {
+                continue;
+            }
+            let p = provider.clone();
+            let q = query.clone();
+            let health = self.health.clone();
+            let sem = sem.clone();
+            let timeout = self.config.per_provider_timeout;
+            let mut local_cancel = cancel_rx.clone();
+            let active_gen = active_generation.clone();
+            join_set.spawn(async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return (pid, Err(ProviderError::CooldownActive));
+                };
+                if *local_cancel.borrow()
+                    || active_gen.load(Ordering::Acquire) != expected_generation
+                {
+                    return (pid, Err(ProviderError::CooldownActive));
+                }
+                let res = tokio::select! {
+                    _ = local_cancel.changed() => Err(ProviderError::CooldownActive),
+                    r = tokio::time::timeout(timeout, p.fetch(&q)) => {
+                        r.unwrap_or(Err(ProviderError::Timeout))
+                    }
+                };
+                match &res {
+                    Ok(_) => health.record_success(pid),
+                    Err(ProviderError::NotFound) => health.record_not_found(pid),
+                    Err(err) => health.record_error(pid, err, Instant::now()),
+                }
+                (pid, res)
+            });
+        }
+
+        while let Some(joined) = join_set.join_next().await {
+            if *cancel_rx.borrow()
+                || active_generation.load(Ordering::Acquire) != expected_generation
+            {
+                join_set.abort_all();
+                return;
+            }
+            if let Ok((pid, res)) = joined {
+                on_result(pid, res);
+            }
+        }
+    }
+
     /// Resolves lyrics for `query`, stopping early on cancellation, track generation mismatch, or best match.
     #[allow(clippy::too_many_arguments)]
     pub async fn resolve_for_generation<F>(
