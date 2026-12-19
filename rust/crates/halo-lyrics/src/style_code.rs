@@ -589,7 +589,11 @@ pub mod gpu {
 
             // SAFETY: Valid D2D target & device context within active BeginDraw.
             unsafe {
-                frame.d2d_rt.Clear(Some(&self.clear_color()));
+                if !crate::coordinator::COVER_ART_BACKDROP_ACTIVE
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    frame.d2d_rt.Clear(Some(&self.clear_color()));
+                }
 
                 for row in &self.prepared_rows {
                     let bounds = row.layout.overall_bounds;
