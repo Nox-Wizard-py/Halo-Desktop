@@ -212,6 +212,7 @@ struct LightingConfig
     bool        lyricsEnabled         = true;
     LyricsStyle lyricsStyle           = LyricsStyle::Classic;
     bool        lyricsClassicEnhanced = false;
+    bool        lyricsCoverArtBg      = false;
     int         lyricsOffsetMs        = 0; // [-60000, +60000], +ms advances lyrics earlier
 
     // Registry persistence: HKEY_CURRENT_USER\Software\HaloDesktop\Lighting
@@ -336,6 +337,11 @@ struct LightingConfig
                 lyricsClassicEnhanced = styleWasImplemented && (lyricsStyle == LyricsStyle::Classic) && (dwVal != 0);
             }
             dwSize = sizeof(dwVal);
+            if (RegQueryValueExW(hLyricsKey, L"LyricsCoverArtBg", nullptr, &dwType, reinterpret_cast<LPBYTE>(&dwVal), &dwSize) == ERROR_SUCCESS)
+            {
+                lyricsCoverArtBg = (dwVal != 0);
+            }
+            dwSize = sizeof(dwVal);
             if (RegQueryValueExW(hLyricsKey, L"LyricsOffsetMs", nullptr, &dwType, reinterpret_cast<LPBYTE>(&dwVal), &dwSize) == ERROR_SUCCESS)
             {
                 int32_t signedOffset = static_cast<int32_t>(dwVal);
@@ -405,6 +411,9 @@ struct LightingConfig
 
             DWORD dwEnhanced = (persistedStyle == LyricsStyle::Classic && lyricsClassicEnhanced) ? 1u : 0u;
             RegSetValueExW(hLyricsKey, L"LyricsClassicEnhanced", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dwEnhanced), sizeof(dwEnhanced));
+
+            DWORD dwCoverBg = lyricsCoverArtBg ? 1u : 0u;
+            RegSetValueExW(hLyricsKey, L"LyricsCoverArtBg", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dwCoverBg), sizeof(dwCoverBg));
 
             DWORD dwOffset = static_cast<DWORD>(static_cast<int32_t>(std::clamp(lyricsOffsetMs, -60000, 60000)));
             RegSetValueExW(hLyricsKey, L"LyricsOffsetMs", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dwOffset), sizeof(dwOffset));
