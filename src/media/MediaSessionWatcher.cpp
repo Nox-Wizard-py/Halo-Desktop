@@ -1042,6 +1042,20 @@ void MediaSessionWatcher::WorkerThreadFunc()
 
                             if (decoded)
                             {
+                                // Ensure cover-art backdrop still receives pixels on cache hits and <600px thumbnails.
+                                if (hqArtworkPbgra.empty() && !cardArtwork.empty() &&
+                                    cardW > 0 && cardH > 0 &&
+                                    cardArtwork.size() == static_cast<size_t>(cardW) * static_cast<size_t>(cardH) * 4u)
+                                {
+                                    hqArtworkPbgra = cardArtwork;
+                                    for (size_t i = 0; i < hqArtworkPbgra.size(); i += 4)
+                                    {
+                                        std::swap(hqArtworkPbgra[i], hqArtworkPbgra[i + 2]);
+                                    }
+                                    hqW = cardW;
+                                    hqH = cardH;
+                                }
+
                                 // Verify that the track hasn't changed during decoding
                                 uint64_t artGen = 0;
                                 {
