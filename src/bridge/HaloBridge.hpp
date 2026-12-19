@@ -116,6 +116,7 @@ public:
     bool GetProviderRoster(std::vector<HaloProviderEntry>& outEntries, bool& outIsAuto) const noexcept;
     bool SetPreferredProvider(const std::string& providerId) noexcept;
     bool ProbeLyricsProviders() noexcept;
+    bool SetCoverArtBackdrop(bool enabled) noexcept;
     HaloBridgeStatus SubmitSyntheticLyrics(uint64_t trackGeneration,
                                            HaloLyricsFormatKind formatKind,
                                            const std::string& providerId,
