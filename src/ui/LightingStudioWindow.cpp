@@ -313,6 +313,7 @@ void LightingStudioWindow::Hide()
     {
         m_providerMenuOpen = false;
         m_hoveredProviderIdx = -1;
+        m_colorPickerOpen = false;
         SetWindowPos(m_hWnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         ShowWindow(m_hWnd, SW_HIDE);
     }
@@ -581,6 +582,7 @@ void LightingStudioWindow::SetActiveSection(int section)
     if (section >= 0 && section <= 1 && m_currentSection != section)
     {
         m_currentSection = section;
+        m_colorPickerOpen = false;
         InvalidateRect(m_hWnd, nullptr, FALSE);
     }
 }
@@ -590,8 +592,42 @@ void LightingStudioWindow::SelectCardColorSlot(int index)
     if (index >= 0 && index < 3)
     {
         m_cardActiveSlot = index;
+        m_colorPickerOpen = true;
         InvalidateRect(m_hWnd, nullptr, FALSE);
     }
+}
+
+float* LightingStudioWindow::GetActiveColorPtr() const
+{
+    if (!m_config) return nullptr;
+    if (m_currentSection == 0)
+    {
+        if (m_config->colorSource == settings::ColorSourceMode::Solid) return m_config->solidColor;
+        if (m_config->colorSource == settings::ColorSourceMode::Mixed)
+        {
+            return (m_activeSlot == 0) ? m_config->color1 :
+                   (m_activeSlot == 1 ? m_config->color2 : m_config->color3);
+        }
+        return nullptr;
+    }
+    if (m_config->mediaCard.material == settings::CardMaterial::Solid &&
+        m_config->mediaCard.solidColorMode == settings::SolidColorMode::MixCustom)
+    {
+        return (m_cardActiveSlot == 0) ? m_config->mediaCard.customColor1 :
+               (m_cardActiveSlot == 1 ? m_config->mediaCard.customColor2 : m_config->mediaCard.customColor3);
+    }
+    return nullptr;
+}
+
+const wchar_t* LightingStudioWindow::GetActiveColorTitle() const
+{
+    if (!m_config) return L"";
+    if (m_currentSection == 0)
+    {
+        if (m_config->colorSource == settings::ColorSourceMode::Solid) return L"Solid Color";
+        return (m_activeSlot == 0) ? L"Color 1" : (m_activeSlot == 1 ? L"Color 2" : L"Color 3");
+    }
+    return (m_cardActiveSlot == 0) ? L"Colour 1" : (m_cardActiveSlot == 1 ? L"Colour 2" : L"Colour 3");
 }
 
 void LightingStudioWindow::ResetMediaCardDefaults()
@@ -977,6 +1013,11 @@ void LightingStudioWindow::Render()
         RenderMediaCardSection();
     }
 
+    if (m_colorPickerOpen)
+    {
+        RenderColorPickerPopup();
+    }
+
     m_renderTarget->SetTransform(D2D1::Matrix3x2F::Identity());
 
     HRESULT hr = m_renderTarget->EndDraw();
@@ -988,25 +1029,6 @@ void LightingStudioWindow::Render()
 
 void LightingStudioWindow::RenderPlasmaSection()
 {
-    // Active color retrieval
-    float* activeCol = nullptr;
-    if (m_config->colorSource == settings::ColorSourceMode::Solid)
-    {
-        activeCol = m_config->solidColor;
-    }
-    else if (m_config->colorSource == settings::ColorSourceMode::Mixed)
-    {
-        activeCol = (m_activeSlot == 0) ? m_config->color1 :
-                    (m_activeSlot == 1 ? m_config->color2 : m_config->color3);
-    }
-    else
-    {
-        activeCol = m_artworkPalette.hot;
-    }
-    auto activeHsb = media::ColorExtractor::RGBtoHSB(activeCol[0], activeCol[1], activeCol[2]);
-
-    GenerateWheelBitmap(activeHsb.b);
-
     // 2. Color Source 3-Mode Segmented Toggle (Artwork, Mixed, Solid)
     D2D1_ROUNDED_RECT segTrack = D2D1::RoundedRect(D2D1::RectF(24.0f, 92.0f, 416.0f, 122.0f), 7.0f, 7.0f);
     m_brushSolid->SetColor(D2D1::ColorF(0.13f, 0.13f, 0.15f, 1.0f));
@@ -1036,7 +1058,7 @@ void LightingStudioWindow::RenderPlasmaSection()
     m_brushSolid->SetColor(isSol ? D2D1::ColorF(1.0f, 1.0f, 1.0f) : D2D1::ColorF(0.55f, 0.55f, 0.60f));
     m_renderTarget->DrawText(L"Solid", 5, m_tfLabelCenter.Get(), D2D1::RectF(286.0f, 98.0f, 414.0f, 116.0f), m_brushSolid.Get());
 
-    // 3. Palette Slots depending on Mode
+    // 3. Palette Slots depending on Mode (clicking a swatch opens the color picker popup)
     if (isArt)
     {
         D2D1_ROUNDED_RECT infoBox = D2D1::RoundedRect(D2D1::RectF(24.0f, 128.0f, 416.0f, 170.0f), 8.0f, 8.0f);
@@ -1113,87 +1135,8 @@ void LightingStudioWindow::RenderPlasmaSection()
         }
     }
 
-    // 4. Circular Color Wheel
-    D2D1_RECT_F wheelDest = D2D1::RectF(
-        WHEEL_CENTER_X - WHEEL_RADIUS, WHEEL_CENTER_Y - WHEEL_RADIUS,
-        WHEEL_CENTER_X + WHEEL_RADIUS, WHEEL_CENTER_Y + WHEEL_RADIUS
-    );
-    m_renderTarget->DrawBitmap(m_wheelBitmap.Get(), &wheelDest);
-
-    m_brushSolid->SetColor(D2D1::ColorF(0.25f, 0.25f, 0.30f, 0.8f));
-    m_renderTarget->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(WHEEL_CENTER_X, WHEEL_CENTER_Y), WHEEL_RADIUS + 0.5f, WHEEL_RADIUS + 0.5f), m_brushSolid.Get(), 1.0f);
-
-    float thumbAngle = activeHsb.h * 2.0f * PI_F;
-    float thumbDist = activeHsb.s * WHEEL_RADIUS;
-    float tx = WHEEL_CENTER_X + thumbDist * std::cos(thumbAngle);
-    float ty = WHEEL_CENTER_Y + thumbDist * std::sin(thumbAngle);
-
-    m_brushSolid->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.55f));
-    m_renderTarget->FillEllipse(D2D1::Ellipse(D2D1::Point2F(tx, ty + 1.0f), 8.0f, 8.0f), m_brushSolid.Get());
-    m_brushSolid->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
-    m_renderTarget->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(tx, ty), 7.0f, 7.0f), m_brushSolid.Get(), 2.0f);
-    m_brushSolid->SetColor(FloatToD2DColor(activeCol));
-    m_renderTarget->FillEllipse(D2D1::Ellipse(D2D1::Point2F(tx, ty), 4.5f, 4.5f), m_brushSolid.Get());
-
-    // 5. Brightness Gradient Slider
-    D2D1_ROUNDED_RECT briTrack = D2D1::RoundedRect(D2D1::RectF(100.0f, 316.0f, 340.0f, 322.0f), 3.0f, 3.0f);
-    auto pureRgb = media::ColorExtractor::HSBtoRGB(activeHsb.h, activeHsb.s, 1.0f);
-    D2D1_GRADIENT_STOP stops[2] = {
-        { 0.0f, D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f) },
-        { 1.0f, D2D1::ColorF(pureRgb.r, pureRgb.g, pureRgb.b, 1.0f) }
-    };
-    Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> stopCollection;
-    m_renderTarget->CreateGradientStopCollection(stops, 2, &stopCollection);
-
-    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> briBrush;
-    if (stopCollection)
-    {
-        m_renderTarget->CreateLinearGradientBrush(
-            D2D1::LinearGradientBrushProperties(D2D1::Point2F(100.0f, 319.0f), D2D1::Point2F(340.0f, 319.0f)),
-            stopCollection.Get(),
-            &briBrush
-        );
-    }
-    if (briBrush)
-    {
-        m_renderTarget->FillRoundedRectangle(&briTrack, briBrush.Get());
-    }
-    m_brushSolid->SetColor(D2D1::ColorF(0.25f, 0.25f, 0.30f, 0.8f));
-    m_renderTarget->DrawRoundedRectangle(&briTrack, m_brushSolid.Get(), 1.0f);
-
-    float briThumbX = 100.0f + std::clamp((activeHsb.b - 0.05f) / 0.95f, 0.0f, 1.0f) * 240.0f;
-    m_brushSolid->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.40f));
-    m_renderTarget->FillEllipse(D2D1::Ellipse(D2D1::Point2F(briThumbX, 320.0f), 7.5f, 7.5f), m_brushSolid.Get());
-    m_brushSolid->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
-    m_renderTarget->FillEllipse(D2D1::Ellipse(D2D1::Point2F(briThumbX, 319.0f), 6.5f, 6.5f), m_brushSolid.Get());
-    m_brushSolid->SetColor(D2D1::ColorF(0.3f, 0.3f, 0.35f, 1.0f));
-    m_renderTarget->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(briThumbX, 319.0f), 6.5f, 6.5f), m_brushSolid.Get(), 1.0f);
-
-    // 6. Hex Code Indicator Pill
-    D2D1_ROUNDED_RECT hexPill = D2D1::RoundedRect(D2D1::RectF(175.0f, 334.0f, 265.0f, 354.0f), 5.0f, 5.0f);
-    m_brushSolid->SetColor(D2D1::ColorF(0.13f, 0.13f, 0.16f, 1.0f));
-    m_renderTarget->FillRoundedRectangle(&hexPill, m_brushSolid.Get());
-    m_brushSolid->SetColor(D2D1::ColorF(0.20f, 0.20f, 0.24f, 1.0f));
-    m_renderTarget->DrawRoundedRectangle(&hexPill, m_brushSolid.Get(), 1.0f);
-
-    if (isArt)
-    {
-        m_brushSolid->SetColor(D2D1::ColorF(0.60f, 0.60f, 0.65f, 1.0f));
-        m_renderTarget->DrawText(L"Artwork", 7, m_tfMono.Get(), D2D1::RectF(175.0f, 337.0f, 265.0f, 351.0f), m_brushSolid.Get());
-
-        D2D1_ROUNDED_RECT veil = D2D1::RoundedRect(D2D1::RectF(80.0f, 176.0f, 360.0f, 358.0f), 10.0f, 10.0f);
-        m_brushSolid->SetColor(D2D1::ColorF(0.090f, 0.090f, 0.105f, 0.60f));
-        m_renderTarget->FillRoundedRectangle(&veil, m_brushSolid.Get());
-    }
-    else
-    {
-        std::wstring hexText = FloatToHex(activeCol);
-        m_brushSolid->SetColor(D2D1::ColorF(0.90f, 0.90f, 0.95f, 1.0f));
-        m_renderTarget->DrawText(hexText.c_str(), static_cast<UINT32>(hexText.length()), m_tfMono.Get(), D2D1::RectF(175.0f, 337.0f, 265.0f, 351.0f), m_brushSolid.Get());
-    }
-
-    // 7. Appearance Card (Thickness, Glow, Speed)
-    D2D1_ROUNDED_RECT cardApp = D2D1::RoundedRect(D2D1::RectF(24.0f, 362.0f, 416.0f, 504.0f), 8.0f, 8.0f);
+    // 4. Appearance Card (Thickness, Glow, Speed) — lifted cleanly after removing inline picker
+    D2D1_ROUNDED_RECT cardApp = D2D1::RoundedRect(D2D1::RectF(24.0f, 192.0f, 416.0f, 334.0f), 8.0f, 8.0f);
     m_brushSolid->SetColor(D2D1::ColorF(0.12f, 0.12f, 0.14f, 1.0f));
     m_renderTarget->FillRoundedRectangle(&cardApp, m_brushSolid.Get());
     m_brushSolid->SetColor(D2D1::ColorF(0.17f, 0.17f, 0.20f, 1.0f));
@@ -1204,9 +1147,9 @@ void LightingStudioWindow::RenderPlasmaSection()
         float value;
         float y;
     } sliders[3] = {
-        { L"Rim Thickness", m_config->thickness, 372.0f },
-        { L"Glow Intensity", m_config->glowIntensity, 416.0f },
-        { L"Animation Speed", m_config->animationSpeed, 460.0f }
+        { L"Rim Thickness", m_config->thickness, 202.0f },
+        { L"Glow Intensity", m_config->glowIntensity, 246.0f },
+        { L"Animation Speed", m_config->animationSpeed, 290.0f }
     };
 
     for (int i = 0; i < 3; ++i)
@@ -1239,20 +1182,20 @@ void LightingStudioWindow::RenderPlasmaSection()
         m_renderTarget->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(thumbX, trackY + 2.5f), 6.5f, 6.5f), m_brushSolid.Get(), 1.0f);
     }
 
-    // 8. Interactive Edge Lighting Blend Slider Capsule
+    // 5. Interactive Edge Lighting Blend Slider Capsule — lifted under appearance card
     const float blend = std::clamp(m_config->edgeBlend, 0.0f, 1.0f);
     const float stop1 = 0.18f + 0.34f * blend;
     const float stop2 = 0.45f + 0.40f * blend;
 
     m_brushSolid->SetColor(D2D1::ColorF(0.65f, 0.65f, 0.70f));
-    m_renderTarget->DrawText(L"Edge Lighting Blend", 19, m_tfSmall.Get(), D2D1::RectF(24.0f, 514.0f, 250.0f, 530.0f), m_brushSolid.Get());
+    m_renderTarget->DrawText(L"Edge Lighting Blend", 19, m_tfSmall.Get(), D2D1::RectF(24.0f, 352.0f, 250.0f, 368.0f), m_brushSolid.Get());
 
     wchar_t blendBuf[16] = {};
     swprintf_s(blendBuf, L"%d%%", static_cast<int>(blend * 100.0f + 0.5f));
     m_brushSolid->SetColor(D2D1::ColorF(0.0f, 0.65f, 1.0f));
-    m_renderTarget->DrawText(blendBuf, static_cast<UINT32>(wcslen(blendBuf)), m_tfMono.Get(), D2D1::RectF(350.0f, 514.0f, 416.0f, 530.0f), m_brushSolid.Get());
+    m_renderTarget->DrawText(blendBuf, static_cast<UINT32>(wcslen(blendBuf)), m_tfMono.Get(), D2D1::RectF(350.0f, 352.0f, 416.0f, 368.0f), m_brushSolid.Get());
 
-    D2D1_ROUNDED_RECT prevCapsule = D2D1::RoundedRect(D2D1::RectF(24.0f, 530.0f, 416.0f, 554.0f), 12.0f, 12.0f);
+    D2D1_ROUNDED_RECT prevCapsule = D2D1::RoundedRect(D2D1::RectF(24.0f, 368.0f, 416.0f, 392.0f), 12.0f, 12.0f);
 
     D2D1_GRADIENT_STOP prevStops[4];
     if (isSol)
@@ -1283,7 +1226,7 @@ void LightingStudioWindow::RenderPlasmaSection()
     if (prevCollection)
     {
         m_renderTarget->CreateLinearGradientBrush(
-            D2D1::LinearGradientBrushProperties(D2D1::Point2F(24.0f, 542.0f), D2D1::Point2F(416.0f, 542.0f)),
+            D2D1::LinearGradientBrushProperties(D2D1::Point2F(24.0f, 380.0f), D2D1::Point2F(416.0f, 380.0f)),
             prevCollection.Get(),
             &prevBrush
         );
@@ -1294,14 +1237,14 @@ void LightingStudioWindow::RenderPlasmaSection()
     }
 
     const float thumbCenter = 49.0f + blend * 342.0f;
-    D2D1_ROUNDED_RECT coreAura = D2D1::RoundedRect(D2D1::RectF(thumbCenter - 25.0f, 532.0f, thumbCenter + 25.0f, 552.0f), 10.0f, 10.0f);
+    D2D1_ROUNDED_RECT coreAura = D2D1::RoundedRect(D2D1::RectF(thumbCenter - 25.0f, 370.0f, thumbCenter + 25.0f, 390.0f), 10.0f, 10.0f);
     m_brushSolid->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.72f));
     m_renderTarget->FillRoundedRectangle(&coreAura, m_brushSolid.Get());
 
     m_brushSolid->SetColor(D2D1::ColorF(0.35f, 0.35f, 0.40f, 0.8f));
     m_renderTarget->DrawRoundedRectangle(&prevCapsule, m_brushSolid.Get(), 1.0f);
 
-    // 9. Bottom Actions (Reset Defaults / Close)
+    // 6. Bottom Actions (Reset Defaults / Close)
     m_brushSolid->SetColor(D2D1::ColorF(0.60f, 0.60f, 0.65f));
     m_renderTarget->DrawText(L"Reset to Defaults", 17, m_tfLabel.Get(), D2D1::RectF(24.0f, 574.0f, 160.0f, 604.0f), m_brushSolid.Get());
 
@@ -1317,13 +1260,6 @@ void LightingStudioWindow::RenderPlasmaSection()
 
 void LightingStudioWindow::RenderMediaCardSection()
 {
-    // Active Media Card color retrieval for wheel/slider
-    float* activeCol = (m_cardActiveSlot == 0) ? m_config->mediaCard.customColor1 :
-                       (m_cardActiveSlot == 1 ? m_config->mediaCard.customColor2 : m_config->mediaCard.customColor3);
-
-    auto activeHsb = media::ColorExtractor::RGBtoHSB(activeCol[0], activeCol[1], activeCol[2]);
-    GenerateWheelBitmap(activeHsb.b);
-
     bool isSolid = (m_config->mediaCard.material == settings::CardMaterial::Solid);
     bool isGlass = (m_config->mediaCard.material == settings::CardMaterial::LiquidGlass);
     bool isGlassmorphism = (m_config->mediaCard.material == settings::CardMaterial::Glassmorphism);
@@ -1370,7 +1306,6 @@ void LightingStudioWindow::RenderMediaCardSection()
 
     if (isGlass)
     {
-        // Liquid Glass info card
         D2D1_ROUNDED_RECT infoBox = D2D1::RoundedRect(D2D1::RectF(24.0f, 154.0f, 416.0f, 218.0f), 8.0f, 8.0f);
         m_brushSolid->SetColor(D2D1::ColorF(0.12f, 0.12f, 0.14f, 1.0f));
         m_renderTarget->FillRoundedRectangle(&infoBox, m_brushSolid.Get());
@@ -1383,23 +1318,9 @@ void LightingStudioWindow::RenderMediaCardSection()
         m_brushSolid->SetColor(D2D1::ColorF(0.55f, 0.55f, 0.60f));
         m_renderTarget->DrawText(L"Hardware-accelerated real-time backdrop refraction, chromatic dispersion and ambient lighting are active. Switch to Solid above to customize colors.",
             145, m_tfSmall.Get(), D2D1::RectF(38.0f, 180.0f, 402.0f, 212.0f), m_brushSolid.Get());
-
-        // Dimmed color wheel & brightness slider
-        D2D1_RECT_F wheelDest = D2D1::RectF(
-            WHEEL_CENTER_X - CARD_WHEEL_RADIUS, CARD_WHEEL_CENTER_Y - CARD_WHEEL_RADIUS,
-            WHEEL_CENTER_X + CARD_WHEEL_RADIUS, CARD_WHEEL_CENTER_Y + CARD_WHEEL_RADIUS
-        );
-        m_renderTarget->DrawBitmap(m_wheelBitmap.Get(), &wheelDest);
-        D2D1_ROUNDED_RECT veil = D2D1::RoundedRect(D2D1::RectF(80.0f, 256.0f, 360.0f, 436.0f), 10.0f, 10.0f);
-        m_brushSolid->SetColor(D2D1::ColorF(0.090f, 0.090f, 0.105f, 0.70f));
-        m_renderTarget->FillRoundedRectangle(&veil, m_brushSolid.Get());
-
-        m_brushSolid->SetColor(D2D1::ColorF(0.60f, 0.60f, 0.65f));
-        m_renderTarget->DrawText(L"Colour customization is active in Solid mode", 44, m_tfSmallCenter.Get(), D2D1::RectF(80.0f, 336.0f, 360.0f, 356.0f), m_brushSolid.Get());
     }
     else if (isGlassmorphism)
     {
-        // Glassmorphism info card
         D2D1_ROUNDED_RECT infoBox = D2D1::RoundedRect(D2D1::RectF(24.0f, 154.0f, 416.0f, 218.0f), 8.0f, 8.0f);
         m_brushSolid->SetColor(D2D1::ColorF(0.12f, 0.12f, 0.14f, 1.0f));
         m_renderTarget->FillRoundedRectangle(&infoBox, m_brushSolid.Get());
@@ -1412,30 +1333,15 @@ void LightingStudioWindow::RenderMediaCardSection()
         m_brushSolid->SetColor(D2D1::ColorF(0.55f, 0.55f, 0.60f));
         m_renderTarget->DrawText(L"Frosted translucent surface with real-time backdrop blur, neutral charcoal tint and soft edge depth. Media content remains sharp and unaffected.",
             140, m_tfSmall.Get(), D2D1::RectF(38.0f, 180.0f, 402.0f, 212.0f), m_brushSolid.Get());
-
-        // Dimmed color wheel & brightness slider
-        D2D1_RECT_F wheelDest = D2D1::RectF(
-            WHEEL_CENTER_X - CARD_WHEEL_RADIUS, CARD_WHEEL_CENTER_Y - CARD_WHEEL_RADIUS,
-            WHEEL_CENTER_X + CARD_WHEEL_RADIUS, CARD_WHEEL_CENTER_Y + CARD_WHEEL_RADIUS
-        );
-        m_renderTarget->DrawBitmap(m_wheelBitmap.Get(), &wheelDest);
-        D2D1_ROUNDED_RECT veil = D2D1::RoundedRect(D2D1::RectF(80.0f, 256.0f, 360.0f, 436.0f), 10.0f, 10.0f);
-        m_brushSolid->SetColor(D2D1::ColorF(0.090f, 0.090f, 0.105f, 0.70f));
-        m_renderTarget->FillRoundedRectangle(&veil, m_brushSolid.Get());
-
-        m_brushSolid->SetColor(D2D1::ColorF(0.60f, 0.60f, 0.65f));
-        m_renderTarget->DrawText(L"Frosted backdrop blur active", 28, m_tfSmallCenter.Get(), D2D1::RectF(80.0f, 336.0f, 360.0f, 356.0f), m_brushSolid.Get());
     }
     else
     {
         bool isDyn = (m_config->mediaCard.solidColorMode == settings::SolidColorMode::DynamicArtwork);
         bool isMix = (m_config->mediaCard.solidColorMode == settings::SolidColorMode::MixCustom);
 
-        // 2. Solid Colour Configuration Label
         m_brushSolid->SetColor(D2D1::ColorF(0.85f, 0.85f, 0.90f));
         m_renderTarget->DrawText(L"Solid Colour Configuration", 26, m_tfLabel.Get(), D2D1::RectF(24.0f, 150.0f, 416.0f, 166.0f), m_brushSolid.Get());
 
-        // 2-option Segmented Mode Selector: Dynamic Artwork Colour | Mix Custom Colours
         D2D1_ROUNDED_RECT modeTrack = D2D1::RoundedRect(D2D1::RectF(24.0f, 168.0f, 416.0f, 200.0f), 7.0f, 7.0f);
         m_brushSolid->SetColor(D2D1::ColorF(0.13f, 0.13f, 0.15f, 1.0f));
         m_renderTarget->FillRoundedRectangle(&modeTrack, m_brushSolid.Get());
@@ -1457,14 +1363,12 @@ void LightingStudioWindow::RenderMediaCardSection()
 
         if (isDyn)
         {
-            // Dynamic Artwork Mode Info Card
             D2D1_ROUNDED_RECT dynCard = D2D1::RoundedRect(D2D1::RectF(24.0f, 206.0f, 416.0f, 248.0f), 8.0f, 8.0f);
             m_brushSolid->SetColor(D2D1::ColorF(0.12f, 0.12f, 0.14f, 1.0f));
             m_renderTarget->FillRoundedRectangle(&dynCard, m_brushSolid.Get());
             m_brushSolid->SetColor(D2D1::ColorF(0.18f, 0.18f, 0.22f, 1.0f));
             m_renderTarget->DrawRoundedRectangle(&dynCard, m_brushSolid.Get(), 1.0f);
 
-            // Calculate derived M3 container color from artwork hot
             const float* dominant = m_artworkPalette.hot;
             auto hsb = media::ColorExtractor::RGBtoHSB(dominant[0], dominant[1], dominant[2]);
             float sat = std::clamp(hsb.s * 0.40f, 0.08f, 0.30f);
@@ -1482,23 +1386,9 @@ void LightingStudioWindow::RenderMediaCardSection()
 
             m_brushSolid->SetColor(D2D1::ColorF(0.55f, 0.55f, 0.60f));
             m_renderTarget->DrawText(L"Material 3 surface container derived with >= 10:1 contrast", 58, m_tfSmall.Get(), D2D1::RectF(64.0f, 228.0f, 402.0f, 244.0f), m_brushSolid.Get());
-
-            // Dimmed wheel & brightness slider
-            D2D1_RECT_F wheelDest = D2D1::RectF(
-                WHEEL_CENTER_X - CARD_WHEEL_RADIUS, CARD_WHEEL_CENTER_Y - CARD_WHEEL_RADIUS,
-                WHEEL_CENTER_X + CARD_WHEEL_RADIUS, CARD_WHEEL_CENTER_Y + CARD_WHEEL_RADIUS
-            );
-            m_renderTarget->DrawBitmap(m_wheelBitmap.Get(), &wheelDest);
-            D2D1_ROUNDED_RECT veil = D2D1::RoundedRect(D2D1::RectF(80.0f, 256.0f, 360.0f, 436.0f), 10.0f, 10.0f);
-            m_brushSolid->SetColor(D2D1::ColorF(0.090f, 0.090f, 0.105f, 0.70f));
-            m_renderTarget->FillRoundedRectangle(&veil, m_brushSolid.Get());
-
-            m_brushSolid->SetColor(D2D1::ColorF(0.60f, 0.60f, 0.65f));
-            m_renderTarget->DrawText(L"Synchronized with active media playback", 38, m_tfSmallCenter.Get(), D2D1::RectF(80.0f, 336.0f, 360.0f, 356.0f), m_brushSolid.Get());
         }
         else
         {
-            // Mix Custom Mode: Row of 3 custom color slots
             const wchar_t* slotTitles[3] = { L"Colour 1", L"Colour 2", L"Colour 3" };
             const float* slotColors[3] = {
                 m_config->mediaCard.customColor1,
@@ -1518,14 +1408,12 @@ void LightingStudioWindow::RenderMediaCardSection()
                 m_brushSolid->SetColor(isSelected ? D2D1::ColorF(0.0f, 0.55f, 1.0f, 1.0f) : D2D1::ColorF(0.18f, 0.18f, 0.22f));
                 m_renderTarget->DrawRoundedRectangle(&slotBox, m_brushSolid.Get(), isSelected ? 1.5f : 1.0f);
 
-                // Swatch Pill
                 D2D1_ROUNDED_RECT swatch = D2D1::RoundedRect(D2D1::RectF(left + 8.0f, 214.0f, left + 30.0f, 236.0f), 5.0f, 5.0f);
                 m_brushSolid->SetColor(FloatToD2DColor(slotColors[i]));
                 m_renderTarget->FillRoundedRectangle(&swatch, m_brushSolid.Get());
                 m_brushSolid->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.40f));
                 m_renderTarget->DrawRoundedRectangle(&swatch, m_brushSolid.Get(), 1.0f);
 
-                // Title & Hex
                 m_brushSolid->SetColor(D2D1::ColorF(0.95f, 0.95f, 1.0f));
                 m_renderTarget->DrawText(slotTitles[i], static_cast<UINT32>(wcslen(slotTitles[i])), m_tfLabel.Get(), D2D1::RectF(left + 36.0f, 210.0f, left + 122.0f, 226.0f), m_brushSolid.Get());
 
@@ -1533,88 +1421,19 @@ void LightingStudioWindow::RenderMediaCardSection()
                 m_brushSolid->SetColor(D2D1::ColorF(0.60f, 0.60f, 0.65f));
                 m_renderTarget->DrawText(hexStr.c_str(), static_cast<UINT32>(hexStr.length()), m_tfSmall.Get(), D2D1::RectF(left + 36.0f, 226.0f, left + 122.0f, 242.0f), m_brushSolid.Get());
             }
-
-            // Interactive Color Wheel
-            D2D1_RECT_F wheelDest = D2D1::RectF(
-                WHEEL_CENTER_X - CARD_WHEEL_RADIUS, CARD_WHEEL_CENTER_Y - CARD_WHEEL_RADIUS,
-                WHEEL_CENTER_X + CARD_WHEEL_RADIUS, CARD_WHEEL_CENTER_Y + CARD_WHEEL_RADIUS
-            );
-            m_renderTarget->DrawBitmap(m_wheelBitmap.Get(), &wheelDest);
-
-            m_brushSolid->SetColor(D2D1::ColorF(0.25f, 0.25f, 0.30f, 0.8f));
-            m_renderTarget->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(WHEEL_CENTER_X, CARD_WHEEL_CENTER_Y), CARD_WHEEL_RADIUS + 0.5f, CARD_WHEEL_RADIUS + 0.5f), m_brushSolid.Get(), 1.0f);
-
-            // Wheel Thumb
-            float thumbAngle = activeHsb.h * 2.0f * PI_F;
-            float thumbDist = activeHsb.s * CARD_WHEEL_RADIUS;
-            float tx = WHEEL_CENTER_X + thumbDist * std::cos(thumbAngle);
-            float ty = CARD_WHEEL_CENTER_Y + thumbDist * std::sin(thumbAngle);
-
-            m_brushSolid->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.55f));
-            m_renderTarget->FillEllipse(D2D1::Ellipse(D2D1::Point2F(tx, ty + 1.0f), 8.0f, 8.0f), m_brushSolid.Get());
-            m_brushSolid->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
-            m_renderTarget->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(tx, ty), 7.0f, 7.0f), m_brushSolid.Get(), 2.0f);
-            m_brushSolid->SetColor(FloatToD2DColor(activeCol));
-            m_renderTarget->FillEllipse(D2D1::Ellipse(D2D1::Point2F(tx, ty), 4.5f, 4.5f), m_brushSolid.Get());
-
-            // Brightness Slider
-            D2D1_ROUNDED_RECT briTrack = D2D1::RoundedRect(D2D1::RectF(100.0f, 396.0f, 340.0f, 402.0f), 3.0f, 3.0f);
-            auto pureRgb = media::ColorExtractor::HSBtoRGB(activeHsb.h, activeHsb.s, 1.0f);
-            D2D1_GRADIENT_STOP stops[2] = {
-                { 0.0f, D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f) },
-                { 1.0f, D2D1::ColorF(pureRgb.r, pureRgb.g, pureRgb.b, 1.0f) }
-            };
-            Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> stopCollection;
-            m_renderTarget->CreateGradientStopCollection(stops, 2, &stopCollection);
-
-            Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> briBrush;
-            if (stopCollection)
-            {
-                m_renderTarget->CreateLinearGradientBrush(
-                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(100.0f, 399.0f), D2D1::Point2F(340.0f, 399.0f)),
-                    stopCollection.Get(),
-                    &briBrush
-                );
-            }
-            if (briBrush)
-            {
-                m_renderTarget->FillRoundedRectangle(&briTrack, briBrush.Get());
-            }
-            m_brushSolid->SetColor(D2D1::ColorF(0.25f, 0.25f, 0.30f, 0.8f));
-            m_renderTarget->DrawRoundedRectangle(&briTrack, m_brushSolid.Get(), 1.0f);
-
-            float briThumbX = 100.0f + std::clamp((activeHsb.b - 0.05f) / 0.95f, 0.0f, 1.0f) * 240.0f;
-            m_brushSolid->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.40f));
-            m_renderTarget->FillEllipse(D2D1::Ellipse(D2D1::Point2F(briThumbX, 400.0f), 7.5f, 7.5f), m_brushSolid.Get());
-            m_brushSolid->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
-            m_renderTarget->FillEllipse(D2D1::Ellipse(D2D1::Point2F(briThumbX, 399.0f), 6.5f, 6.5f), m_brushSolid.Get());
-            m_brushSolid->SetColor(D2D1::ColorF(0.3f, 0.3f, 0.35f, 1.0f));
-            m_renderTarget->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(briThumbX, 399.0f), 6.5f, 6.5f), m_brushSolid.Get(), 1.0f);
-
-            // Hex Pill
-            D2D1_ROUNDED_RECT hexPill = D2D1::RoundedRect(D2D1::RectF(175.0f, 414.0f, 265.0f, 434.0f), 5.0f, 5.0f);
-            m_brushSolid->SetColor(D2D1::ColorF(0.13f, 0.13f, 0.16f, 1.0f));
-            m_renderTarget->FillRoundedRectangle(&hexPill, m_brushSolid.Get());
-            m_brushSolid->SetColor(D2D1::ColorF(0.20f, 0.20f, 0.24f, 1.0f));
-            m_renderTarget->DrawRoundedRectangle(&hexPill, m_brushSolid.Get(), 1.0f);
-
-            std::wstring hexText = FloatToHex(activeCol);
-            m_brushSolid->SetColor(D2D1::ColorF(0.90f, 0.90f, 0.95f, 1.0f));
-            m_renderTarget->DrawText(hexText.c_str(), static_cast<UINT32>(hexText.length()), m_tfMono.Get(), D2D1::RectF(175.0f, 417.0f, 265.0f, 431.0f), m_brushSolid.Get());
         }
     }
 
-    // 4. Live Media Card Preview Capsule
+    // 4. Lifted Live Media Card Preview Capsule (was y=444..550 -> now y=268..374)
     m_brushSolid->SetColor(D2D1::ColorF(0.65f, 0.65f, 0.70f));
-    m_renderTarget->DrawText(L"Media Card Background Preview", 30, m_tfSmall.Get(), D2D1::RectF(24.0f, 444.0f, 250.0f, 460.0f), m_brushSolid.Get());
+    m_renderTarget->DrawText(L"Media Card Background Preview", 29, m_tfSmall.Get(), D2D1::RectF(24.0f, 268.0f, 250.0f, 284.0f), m_brushSolid.Get());
 
-    D2D1_ROUNDED_RECT prevCard = D2D1::RoundedRect(D2D1::RectF(24.0f, 462.0f, 416.0f, 550.0f), 12.0f, 12.0f);
+    D2D1_ROUNDED_RECT prevCard = D2D1::RoundedRect(D2D1::RectF(24.0f, 286.0f, 416.0f, 374.0f), 12.0f, 12.0f);
 
     if (isSolid)
     {
         if (m_config->mediaCard.solidColorMode == settings::SolidColorMode::DynamicArtwork)
         {
-            // Dynamic Artwork container fill
             const float* dominant = m_artworkPalette.hot;
             auto hsb = media::ColorExtractor::RGBtoHSB(dominant[0], dominant[1], dominant[2]);
             float sat = std::clamp(hsb.s * 0.40f, 0.08f, 0.30f);
@@ -1626,7 +1445,6 @@ void LightingStudioWindow::RenderMediaCardSection()
         }
         else
         {
-            // 3-color custom blend
             D2D1_GRADIENT_STOP stops[3] = {
                 { 0.0f, FloatToD2DColor(m_config->mediaCard.customColor1) },
                 { 0.5f, FloatToD2DColor(m_config->mediaCard.customColor2) },
@@ -1638,7 +1456,7 @@ void LightingStudioWindow::RenderMediaCardSection()
             if (stopCollection)
             {
                 m_renderTarget->CreateLinearGradientBrush(
-                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(24.0f, 462.0f), D2D1::Point2F(416.0f, 550.0f)),
+                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(24.0f, 286.0f), D2D1::Point2F(416.0f, 374.0f)),
                     stopCollection.Get(),
                     &gradBrush
                 );
@@ -1651,57 +1469,82 @@ void LightingStudioWindow::RenderMediaCardSection()
     }
     else if (isGlass)
     {
-        // Liquid Glass replica preview
         m_brushSolid->SetColor(D2D1::ColorF(0.06f, 0.06f, 0.10f, 0.70f));
         m_renderTarget->FillRoundedRectangle(&prevCard, m_brushSolid.Get());
 
-        D2D1_ROUNDED_RECT sheen = D2D1::RoundedRect(D2D1::RectF(25.0f, 463.0f, 415.0f, 500.0f), 11.0f, 11.0f);
+        D2D1_ROUNDED_RECT sheen = D2D1::RoundedRect(D2D1::RectF(25.0f, 287.0f, 415.0f, 324.0f), 11.0f, 11.0f);
         m_brushSolid->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.07f));
         m_renderTarget->FillRoundedRectangle(&sheen, m_brushSolid.Get());
     }
     else if (isGlassmorphism)
     {
-        // Glassmorphism frosted preview — dark charcoal tint #1B1C1F at 38% opacity; see-through frosted glass
         m_brushSolid->SetColor(D2D1::ColorF(0.108f, 0.110f, 0.122f, 0.38f));
         m_renderTarget->FillRoundedRectangle(&prevCard, m_brushSolid.Get());
 
-        D2D1_ROUNDED_RECT sheen = D2D1::RoundedRect(D2D1::RectF(25.0f, 463.0f, 415.0f, 495.0f), 11.0f, 11.0f);
+        D2D1_ROUNDED_RECT sheen = D2D1::RoundedRect(D2D1::RectF(25.0f, 287.0f, 415.0f, 319.0f), 11.0f, 11.0f);
         m_brushSolid->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.04f));
         m_renderTarget->FillRoundedRectangle(&sheen, m_brushSolid.Get());
     }
 
-    // Outer border for preview card
     m_brushSolid->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.12f));
     m_renderTarget->DrawRoundedRectangle(&prevCard, m_brushSolid.Get(), 1.0f);
 
     // Mini UI mockup inside preview card
-    // Mini artwork square at left (48x48)
-    D2D1_ROUNDED_RECT miniArt = D2D1::RoundedRect(D2D1::RectF(36.0f, 474.0f, 96.0f, 534.0f), 8.0f, 8.0f);
+    D2D1_ROUNDED_RECT miniArt = D2D1::RoundedRect(D2D1::RectF(36.0f, 298.0f, 96.0f, 358.0f), 8.0f, 8.0f);
     m_brushSolid->SetColor(FloatToD2DColor(m_artworkPalette.hot));
     m_renderTarget->FillRoundedRectangle(&miniArt, m_brushSolid.Get());
     m_brushSolid->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.20f));
     m_renderTarget->DrawRoundedRectangle(&miniArt, m_brushSolid.Get(), 1.0f);
 
-    // Mini Title Bar
-    D2D1_ROUNDED_RECT barTitle = D2D1::RoundedRect(D2D1::RectF(108.0f, 480.0f, 260.0f, 492.0f), 3.0f, 3.0f);
+    D2D1_ROUNDED_RECT barTitle = D2D1::RoundedRect(D2D1::RectF(108.0f, 304.0f, 260.0f, 316.0f), 3.0f, 3.0f);
     m_brushSolid->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.85f));
     m_renderTarget->FillRoundedRectangle(&barTitle, m_brushSolid.Get());
 
-    // Mini Artist Bar
-    D2D1_ROUNDED_RECT barArtist = D2D1::RoundedRect(D2D1::RectF(108.0f, 498.0f, 210.0f, 508.0f), 3.0f, 3.0f);
+    D2D1_ROUNDED_RECT barArtist = D2D1::RoundedRect(D2D1::RectF(108.0f, 322.0f, 210.0f, 332.0f), 3.0f, 3.0f);
     m_brushSolid->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.40f));
     m_renderTarget->FillRoundedRectangle(&barArtist, m_brushSolid.Get());
 
-    // Mini Seekbar
-    D2D1_ROUNDED_RECT miniSeek = D2D1::RoundedRect(D2D1::RectF(108.0f, 518.0f, 400.0f, 522.0f), 2.0f, 2.0f);
+    D2D1_ROUNDED_RECT miniSeek = D2D1::RoundedRect(D2D1::RectF(108.0f, 342.0f, 400.0f, 346.0f), 2.0f, 2.0f);
     m_brushSolid->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.15f));
     m_renderTarget->FillRoundedRectangle(&miniSeek, m_brushSolid.Get());
 
-    D2D1_ROUNDED_RECT miniSeekFill = D2D1::RoundedRect(D2D1::RectF(108.0f, 518.0f, 230.0f, 522.0f), 2.0f, 2.0f);
+    D2D1_ROUNDED_RECT miniSeekFill = D2D1::RoundedRect(D2D1::RectF(108.0f, 342.0f, 230.0f, 346.0f), 2.0f, 2.0f);
     m_brushSolid->SetColor(D2D1::ColorF(0.0f, 0.65f, 1.0f, 0.90f));
     m_renderTarget->FillRoundedRectangle(&miniSeekFill, m_brushSolid.Get());
 
-    // 5. Bottom Actions: Reset to Default (left) and Close (right)
+    // 5. Media Card Size Slider Card (lifted directly under preview)
+    D2D1_ROUNDED_RECT sizeCard = D2D1::RoundedRect(D2D1::RectF(24.0f, 392.0f, 416.0f, 446.0f), 8.0f, 8.0f);
+    m_brushSolid->SetColor(D2D1::ColorF(0.12f, 0.12f, 0.14f, 1.0f));
+    m_renderTarget->FillRoundedRectangle(&sizeCard, m_brushSolid.Get());
+    m_brushSolid->SetColor(D2D1::ColorF(0.17f, 0.17f, 0.20f, 1.0f));
+    m_renderTarget->DrawRoundedRectangle(&sizeCard, m_brushSolid.Get(), 1.0f);
+
+    m_brushSolid->SetColor(D2D1::ColorF(0.85f, 0.85f, 0.90f));
+    m_renderTarget->DrawText(L"Media Card Size", 15, m_tfLabel.Get(), D2D1::RectF(38.0f, 402.0f, 240.0f, 418.0f), m_brushSolid.Get());
+
+    wchar_t scaleBuf[16] = {};
+    swprintf_s(scaleBuf, L"%.1fx", m_config->mediaCard.scale);
+    m_brushSolid->SetColor(D2D1::ColorF(0.0f, 0.65f, 1.0f));
+    m_renderTarget->DrawText(scaleBuf, static_cast<UINT32>(wcslen(scaleBuf)), m_tfMono.Get(), D2D1::RectF(350.0f, 402.0f, 402.0f, 418.0f), m_brushSolid.Get());
+
+    const float normScale = std::clamp((m_config->mediaCard.scale - 1.0f) / 2.0f, 0.0f, 1.0f);
+    const float thumbX = 38.0f + normScale * 364.0f;
+    D2D1_ROUNDED_RECT trk = D2D1::RoundedRect(D2D1::RectF(38.0f, 424.0f, 402.0f, 429.0f), 2.5f, 2.5f);
+    m_brushSolid->SetColor(D2D1::ColorF(0.19f, 0.19f, 0.23f));
+    m_renderTarget->FillRoundedRectangle(&trk, m_brushSolid.Get());
+
+    D2D1_ROUNDED_RECT fillTrk = D2D1::RoundedRect(D2D1::RectF(38.0f, 424.0f, thumbX, 429.0f), 2.5f, 2.5f);
+    m_brushSolid->SetColor(D2D1::ColorF(0.0f, 0.55f, 1.0f));
+    m_renderTarget->FillRoundedRectangle(&fillTrk, m_brushSolid.Get());
+
+    m_brushSolid->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.35f));
+    m_renderTarget->FillEllipse(D2D1::Ellipse(D2D1::Point2F(thumbX, 427.5f), 7.5f, 7.5f), m_brushSolid.Get());
+    m_brushSolid->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f));
+    m_renderTarget->FillEllipse(D2D1::Ellipse(D2D1::Point2F(thumbX, 426.5f), 6.5f, 6.5f), m_brushSolid.Get());
+    m_brushSolid->SetColor(D2D1::ColorF(0.4f, 0.4f, 0.45f));
+    m_renderTarget->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(thumbX, 426.5f), 6.5f, 6.5f), m_brushSolid.Get(), 1.0f);
+
+    // 6. Bottom Actions: Reset to Default (left) and Close (right)
     m_brushSolid->SetColor(D2D1::ColorF(0.60f, 0.60f, 0.65f));
     m_renderTarget->DrawText(L"Reset to Defaults", 17, m_tfLabel.Get(), D2D1::RectF(24.0f, 574.0f, 160.0f, 604.0f), m_brushSolid.Get());
 
@@ -1715,36 +1558,112 @@ void LightingStudioWindow::RenderMediaCardSection()
     m_renderTarget->DrawText(L"Close", 5, m_tfLabelCenter.Get(), D2D1::RectF(326.0f, 577.0f, 416.0f, 597.0f), m_brushSolid.Get());
 }
 
+void LightingStudioWindow::RenderColorPickerPopup()
+{
+    float* activeCol = GetActiveColorPtr();
+    if (!activeCol) return;
+
+    auto activeHsb = media::ColorExtractor::RGBtoHSB(activeCol[0], activeCol[1], activeCol[2]);
+    GenerateWheelBitmap(activeHsb.b);
+
+    // Dim full unified Studio window behind the popup
+    m_brushSolid->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.55f));
+    m_renderTarget->FillRectangle(D2D1::RectF(-RIGHT_COL_X, 0.0f, COLUMN_WIDTH, DESIGN_HEIGHT), m_brushSolid.Get());
+
+    D2D1_ROUNDED_RECT card = D2D1::RoundedRect(D2D1::RectF(POPUP_LEFT, POPUP_TOP, POPUP_RIGHT, POPUP_BOTTOM), 12.0f, 12.0f);
+    m_brushSolid->SetColor(D2D1::ColorF(0.11f, 0.115f, 0.14f, 1.0f));
+    m_renderTarget->FillRoundedRectangle(&card, m_brushSolid.Get());
+    m_brushSolid->SetColor(D2D1::ColorF(0.24f, 0.25f, 0.31f, 1.0f));
+    m_renderTarget->DrawRoundedRectangle(&card, m_brushSolid.Get(), 1.2f);
+
+    const wchar_t* title = GetActiveColorTitle();
+    m_brushSolid->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+    m_renderTarget->DrawText(title, static_cast<UINT32>(wcslen(title)), m_tfLabel.Get(),
+        D2D1::RectF(POPUP_LEFT + 18.0f, POPUP_TOP + 16.0f, POPUP_RIGHT - 86.0f, POPUP_TOP + 36.0f), m_brushSolid.Get());
+
+    D2D1_ROUNDED_RECT doneBtn = D2D1::RoundedRect(D2D1::RectF(POPUP_RIGHT - 74.0f, POPUP_TOP + 12.0f, POPUP_RIGHT - 16.0f, POPUP_TOP + 38.0f), 6.0f, 6.0f);
+    m_brushSolid->SetColor(D2D1::ColorF(0.20f, 0.22f, 0.28f, 1.0f));
+    m_renderTarget->FillRoundedRectangle(&doneBtn, m_brushSolid.Get());
+    m_brushSolid->SetColor(D2D1::ColorF(0.30f, 0.32f, 0.40f, 1.0f));
+    m_renderTarget->DrawRoundedRectangle(&doneBtn, m_brushSolid.Get(), 1.0f);
+    m_brushSolid->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+    m_renderTarget->DrawText(L"Done", 4, m_tfSmallCenter.Get(),
+        D2D1::RectF(POPUP_RIGHT - 74.0f, POPUP_TOP + 17.0f, POPUP_RIGHT - 16.0f, POPUP_TOP + 33.0f), m_brushSolid.Get());
+
+    // Circular Color Wheel
+    D2D1_RECT_F wheelDest = D2D1::RectF(
+        WHEEL_CENTER_X - WHEEL_RADIUS, WHEEL_CENTER_Y - WHEEL_RADIUS,
+        WHEEL_CENTER_X + WHEEL_RADIUS, WHEEL_CENTER_Y + WHEEL_RADIUS
+    );
+    m_renderTarget->DrawBitmap(m_wheelBitmap.Get(), &wheelDest);
+
+    m_brushSolid->SetColor(D2D1::ColorF(0.25f, 0.25f, 0.30f, 0.8f));
+    m_renderTarget->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(WHEEL_CENTER_X, WHEEL_CENTER_Y), WHEEL_RADIUS + 0.5f, WHEEL_RADIUS + 0.5f), m_brushSolid.Get(), 1.0f);
+
+    float thumbAngle = activeHsb.h * 2.0f * PI_F;
+    float thumbDist = activeHsb.s * WHEEL_RADIUS;
+    float tx = WHEEL_CENTER_X + thumbDist * std::cos(thumbAngle);
+    float ty = WHEEL_CENTER_Y + thumbDist * std::sin(thumbAngle);
+
+    m_brushSolid->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.55f));
+    m_renderTarget->FillEllipse(D2D1::Ellipse(D2D1::Point2F(tx, ty + 1.0f), 8.0f, 8.0f), m_brushSolid.Get());
+    m_brushSolid->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+    m_renderTarget->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(tx, ty), 7.0f, 7.0f), m_brushSolid.Get(), 2.0f);
+    m_brushSolid->SetColor(FloatToD2DColor(activeCol));
+    m_renderTarget->FillEllipse(D2D1::Ellipse(D2D1::Point2F(tx, ty), 4.5f, 4.5f), m_brushSolid.Get());
+
+    // Brightness Gradient Slider
+    D2D1_ROUNDED_RECT briTrack = D2D1::RoundedRect(D2D1::RectF(100.0f, POPUP_BRI_Y, 340.0f, POPUP_BRI_Y + 6.0f), 3.0f, 3.0f);
+    auto pureRgb = media::ColorExtractor::HSBtoRGB(activeHsb.h, activeHsb.s, 1.0f);
+    D2D1_GRADIENT_STOP stops[2] = {
+        { 0.0f, D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f) },
+        { 1.0f, D2D1::ColorF(pureRgb.r, pureRgb.g, pureRgb.b, 1.0f) }
+    };
+    Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> stopCollection;
+    m_renderTarget->CreateGradientStopCollection(stops, 2, &stopCollection);
+    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> briBrush;
+    if (stopCollection)
+    {
+        m_renderTarget->CreateLinearGradientBrush(
+            D2D1::LinearGradientBrushProperties(D2D1::Point2F(100.0f, POPUP_BRI_Y + 3.0f), D2D1::Point2F(340.0f, POPUP_BRI_Y + 3.0f)),
+            stopCollection.Get(),
+            &briBrush
+        );
+    }
+    if (briBrush) m_renderTarget->FillRoundedRectangle(&briTrack, briBrush.Get());
+    m_brushSolid->SetColor(D2D1::ColorF(0.25f, 0.25f, 0.30f, 0.8f));
+    m_renderTarget->DrawRoundedRectangle(&briTrack, m_brushSolid.Get(), 1.0f);
+
+    float briThumbX = 100.0f + std::clamp((activeHsb.b - 0.05f) / 0.95f, 0.0f, 1.0f) * 240.0f;
+    m_brushSolid->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.40f));
+    m_renderTarget->FillEllipse(D2D1::Ellipse(D2D1::Point2F(briThumbX, POPUP_BRI_Y + 4.0f), 7.5f, 7.5f), m_brushSolid.Get());
+    m_brushSolid->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+    m_renderTarget->FillEllipse(D2D1::Ellipse(D2D1::Point2F(briThumbX, POPUP_BRI_Y + 3.0f), 6.5f, 6.5f), m_brushSolid.Get());
+    m_brushSolid->SetColor(D2D1::ColorF(0.3f, 0.3f, 0.35f, 1.0f));
+    m_renderTarget->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(briThumbX, POPUP_BRI_Y + 3.0f), 6.5f, 6.5f), m_brushSolid.Get(), 1.0f);
+
+    // Hex Pill
+    D2D1_ROUNDED_RECT hexPill = D2D1::RoundedRect(D2D1::RectF(175.0f, 368.0f, 265.0f, 392.0f), 5.0f, 5.0f);
+    m_brushSolid->SetColor(D2D1::ColorF(0.14f, 0.14f, 0.18f, 1.0f));
+    m_renderTarget->FillRoundedRectangle(&hexPill, m_brushSolid.Get());
+    m_brushSolid->SetColor(D2D1::ColorF(0.22f, 0.22f, 0.28f, 1.0f));
+    m_renderTarget->DrawRoundedRectangle(&hexPill, m_brushSolid.Get(), 1.0f);
+
+    std::wstring hexText = FloatToHex(activeCol);
+    m_brushSolid->SetColor(D2D1::ColorF(0.92f, 0.92f, 0.97f, 1.0f));
+    m_renderTarget->DrawText(hexText.c_str(), static_cast<UINT32>(hexText.length()), m_tfMono.Get(), D2D1::RectF(175.0f, 372.0f, 265.0f, 388.0f), m_brushSolid.Get());
+}
+
 void LightingStudioWindow::UpdateColorFromWheel(float mouseX, float mouseY)
 {
-    if (!m_config) return;
-
-    float centerY = (m_currentSection == 0) ? WHEEL_CENTER_Y : CARD_WHEEL_CENTER_Y;
-    float radius = (m_currentSection == 0) ? WHEEL_RADIUS : CARD_WHEEL_RADIUS;
-
-    float* col = nullptr;
-    if (m_currentSection == 0)
-    {
-        if (m_config->colorSource == settings::ColorSourceMode::Artwork) return;
-        col = (m_config->colorSource == settings::ColorSourceMode::Solid)
-            ? m_config->solidColor
-            : ((m_activeSlot == 0) ? m_config->color1 : (m_activeSlot == 1 ? m_config->color2 : m_config->color3));
-    }
-    else
-    {
-        if (m_config->mediaCard.material != settings::CardMaterial::Solid ||
-            m_config->mediaCard.solidColorMode != settings::SolidColorMode::MixCustom) return;
-        col = (m_cardActiveSlot == 0) ? m_config->mediaCard.customColor1 :
-              (m_cardActiveSlot == 1 ? m_config->mediaCard.customColor2 : m_config->mediaCard.customColor3);
-    }
-
+    float* col = GetActiveColorPtr();
     if (!col) return;
 
     float dx = mouseX - WHEEL_CENTER_X;
-    float dy = mouseY - centerY;
+    float dy = mouseY - WHEEL_CENTER_Y;
     float dist = std::sqrt(dx * dx + dy * dy);
 
-    float sat = std::clamp(dist / radius, 0.0f, 1.0f);
+    float sat = std::clamp(dist / WHEEL_RADIUS, 0.0f, 1.0f);
     float angle = std::atan2(dy, dx);
     if (angle < 0.0f) angle += 2.0f * PI_F;
     float hue = angle / (2.0f * PI_F);
@@ -1764,24 +1683,7 @@ void LightingStudioWindow::UpdateColorFromWheel(float mouseX, float mouseY)
 
 void LightingStudioWindow::UpdateBrightnessFromSlider(float mouseX)
 {
-    if (!m_config) return;
-
-    float* col = nullptr;
-    if (m_currentSection == 0)
-    {
-        if (m_config->colorSource == settings::ColorSourceMode::Artwork) return;
-        col = (m_config->colorSource == settings::ColorSourceMode::Solid)
-            ? m_config->solidColor
-            : ((m_activeSlot == 0) ? m_config->color1 : (m_activeSlot == 1 ? m_config->color2 : m_config->color3));
-    }
-    else
-    {
-        if (m_config->mediaCard.material != settings::CardMaterial::Solid ||
-            m_config->mediaCard.solidColorMode != settings::SolidColorMode::MixCustom) return;
-        col = (m_cardActiveSlot == 0) ? m_config->mediaCard.customColor1 :
-              (m_cardActiveSlot == 1 ? m_config->mediaCard.customColor2 : m_config->mediaCard.customColor3);
-    }
-
+    float* col = GetActiveColorPtr();
     if (!col) return;
 
     float bri = std::clamp((mouseX - 100.0f) / 240.0f, 0.05f, 1.0f);
@@ -1829,13 +1731,59 @@ void LightingStudioWindow::UpdateBlendSlider(float mouseX)
     InvalidateRect(m_hWnd, nullptr, FALSE);
 }
 
+void LightingStudioWindow::UpdateCardScaleSlider(float mouseX)
+{
+    if (!m_config) return;
+
+    float norm = std::clamp((mouseX - 38.0f) / 364.0f, 0.0f, 1.0f);
+    m_config->mediaCard.scale = 1.0f + norm * 2.0f;
+
+    NotifyChanged();
+    InvalidateRect(m_hWnd, nullptr, FALSE);
+}
+
 void LightingStudioWindow::SelectColorSlot(int index)
 {
     if (index >= 0 && index < 3)
     {
         m_activeSlot = index;
+        m_colorPickerOpen = true;
         InvalidateRect(m_hWnd, nullptr, FALSE);
     }
+}
+
+bool LightingStudioWindow::IsColorPickerHandCursor(float lx, float y) const
+{
+    if (lx >= POPUP_RIGHT - 74.0f && lx <= POPUP_RIGHT - 16.0f && y >= POPUP_TOP + 12.0f && y <= POPUP_TOP + 38.0f) return true;
+    if (std::hypot(lx - WHEEL_CENTER_X, y - WHEEL_CENTER_Y) <= WHEEL_RADIUS + 6.0f) return true;
+    if (y >= POPUP_BRI_Y - 10.0f && y <= POPUP_BRI_Y + 16.0f && lx >= 95.0f && lx <= 345.0f) return true;
+    return false;
+}
+
+bool LightingStudioWindow::HandleColorPickerClick(float lx, float y)
+{
+    // Click outside popup or on Done closes it cleanly.
+    const bool insideCard = (lx >= POPUP_LEFT && lx <= POPUP_RIGHT && y >= POPUP_TOP && y <= POPUP_BOTTOM);
+    const bool onDone = (lx >= POPUP_RIGHT - 74.0f && lx <= POPUP_RIGHT - 16.0f && y >= POPUP_TOP + 12.0f && y <= POPUP_TOP + 38.0f);
+    if (!insideCard || onDone)
+    {
+        m_colorPickerOpen = false;
+        InvalidateRect(m_hWnd, nullptr, FALSE);
+        return true;
+    }
+    if (std::hypot(lx - WHEEL_CENTER_X, y - WHEEL_CENTER_Y) <= WHEEL_RADIUS + 8.0f)
+    {
+        m_dragState = DragState::ColorWheel;
+        UpdateColorFromWheel(lx, y);
+        return true;
+    }
+    if (y >= POPUP_BRI_Y - 10.0f && y <= POPUP_BRI_Y + 16.0f && lx >= 95.0f && lx <= 345.0f)
+    {
+        m_dragState = DragState::BrightnessSlider;
+        UpdateBrightnessFromSlider(lx);
+        return true;
+    }
+    return true;
 }
 
 void LightingStudioWindow::ResetDefaults()
@@ -1970,13 +1918,8 @@ bool LightingStudioWindow::IsRightColumnHandCursor(float lx, float cy) const
             if (m_config && m_config->colorSource == settings::ColorSourceMode::Mixed && lx >= 24.0f && lx <= 416.0f) return true;
             if (m_config && m_config->colorSource == settings::ColorSourceMode::Solid && lx >= 140.0f && lx <= 300.0f) return true;
         }
-        if (m_config && m_config->colorSource != settings::ColorSourceMode::Artwork)
-        {
-            if (std::hypot(lx - WHEEL_CENTER_X, cy - WHEEL_CENTER_Y) <= WHEEL_RADIUS + 6.0f) return true;
-            if (cy >= 310.0f && cy <= 330.0f && lx >= 95.0f && lx <= 345.0f) return true;
-        }
-        if (cy >= 368.0f && cy <= 496.0f && lx >= 32.0f && lx <= 408.0f) return true;
-        if (cy >= 528.0f && cy <= 556.0f && lx >= 24.0f && lx <= 416.0f) return true;
+        if (cy >= 198.0f && cy <= 326.0f && lx >= 32.0f && lx <= 408.0f) return true;
+        if (cy >= 366.0f && cy <= 394.0f && lx >= 24.0f && lx <= 416.0f) return true;
     }
     else if (m_currentSection == 1)
     {
@@ -1987,10 +1930,9 @@ bool LightingStudioWindow::IsRightColumnHandCursor(float lx, float cy) const
             if (m_config->mediaCard.solidColorMode == settings::SolidColorMode::MixCustom)
             {
                 if (cy >= 206.0f && cy <= 248.0f && lx >= 24.0f && lx <= 416.0f) return true;
-                if (std::hypot(lx - WHEEL_CENTER_X, cy - CARD_WHEEL_CENTER_Y) <= CARD_WHEEL_RADIUS + 6.0f) return true;
-                if (cy >= 390.0f && cy <= 410.0f && lx >= 95.0f && lx <= 345.0f) return true;
             }
         }
+        if (cy >= 412.0f && cy <= 442.0f && lx >= 32.0f && lx <= 408.0f) return true;
     }
 
     if (cy >= 566.0f && cy <= 610.0f && ((lx >= 24.0f && lx <= 160.0f) || (lx >= 326.0f && lx <= 416.0f)))
@@ -2139,30 +2081,14 @@ bool LightingStudioWindow::HandleRightColumnClick(float lx, float y)
             }
         }
 
-        if (m_config && m_config->colorSource != settings::ColorSourceMode::Artwork)
-        {
-            if (std::hypot(lx - WHEEL_CENTER_X, y - WHEEL_CENTER_Y) <= WHEEL_RADIUS + 8.0f)
-            {
-                m_dragState = DragState::ColorWheel;
-                UpdateColorFromWheel(lx, y);
-                return true;
-            }
-            if (y >= 310.0f && y <= 330.0f && lx >= 95.0f && lx <= 345.0f)
-            {
-                m_dragState = DragState::BrightnessSlider;
-                UpdateBrightnessFromSlider(lx);
-                return true;
-            }
-        }
-
         if (lx >= 32.0f && lx <= 408.0f)
         {
-            if (y >= 384.0f && y <= 408.0f)      { m_dragState = DragState::ThicknessSlider; UpdateAppearanceSlider(0, lx); return true; }
-            else if (y >= 426.0f && y <= 450.0f) { m_dragState = DragState::GlowSlider;      UpdateAppearanceSlider(1, lx); return true; }
-            else if (y >= 468.0f && y <= 492.0f) { m_dragState = DragState::SpeedSlider;     UpdateAppearanceSlider(2, lx); return true; }
+            if (y >= 214.0f && y <= 238.0f)      { m_dragState = DragState::ThicknessSlider; UpdateAppearanceSlider(0, lx); return true; }
+            else if (y >= 256.0f && y <= 280.0f) { m_dragState = DragState::GlowSlider;      UpdateAppearanceSlider(1, lx); return true; }
+            else if (y >= 298.0f && y <= 322.0f) { m_dragState = DragState::SpeedSlider;     UpdateAppearanceSlider(2, lx); return true; }
         }
 
-        if (lx >= 24.0f && lx <= 416.0f && y >= 528.0f && y <= 556.0f)
+        if (lx >= 24.0f && lx <= 416.0f && y >= 366.0f && y <= 394.0f)
         {
             m_dragState = DragState::BlendSlider;
             UpdateBlendSlider(lx);
@@ -2206,19 +2132,14 @@ bool LightingStudioWindow::HandleRightColumnClick(float lx, float y)
                     else if (lx >= 158.0f && lx <= 282.0f) { SelectCardColorSlot(1); return true; }
                     else if (lx >= 292.0f && lx <= 416.0f) { SelectCardColorSlot(2); return true; }
                 }
-                if (std::hypot(lx - WHEEL_CENTER_X, y - CARD_WHEEL_CENTER_Y) <= CARD_WHEEL_RADIUS + 8.0f)
-                {
-                    m_dragState = DragState::ColorWheel;
-                    UpdateColorFromWheel(lx, y);
-                    return true;
-                }
-                if (y >= 390.0f && y <= 410.0f && lx >= 95.0f && lx <= 345.0f)
-                {
-                    m_dragState = DragState::BrightnessSlider;
-                    UpdateBrightnessFromSlider(lx);
-                    return true;
-                }
             }
+        }
+
+        if (lx >= 32.0f && lx <= 408.0f && y >= 412.0f && y <= 442.0f)
+        {
+            m_dragState = DragState::CardScaleSlider;
+            UpdateCardScaleSlider(lx);
+            return true;
         }
 
         if (y >= 566.0f && y <= 610.0f && lx >= 24.0f && lx <= 160.0f)
@@ -2277,6 +2198,12 @@ LRESULT LightingStudioWindow::HandleMessage(HWND hWnd, UINT uMsg, WPARAM wParam,
     case WM_KEYDOWN:
         if (wParam == VK_ESCAPE)
         {
+            if (m_colorPickerOpen)
+            {
+                m_colorPickerOpen = false;
+                InvalidateRect(m_hWnd, nullptr, FALSE);
+                return 0;
+            }
             if (m_providerMenuOpen)
             {
                 m_providerMenuOpen = false;
@@ -2336,9 +2263,11 @@ LRESULT LightingStudioWindow::HandleMessage(HWND hWnd, UINT uMsg, WPARAM wParam,
         float cx = static_cast<float>(pt.x) * 96.0f / dpiX;
         float cy = static_cast<float>(pt.y) * 96.0f / dpiY;
 
-        bool isHand = (cx < RIGHT_COL_X)
-            ? IsLeftColumnHandCursor(cx, cy)
-            : IsRightColumnHandCursor(cx - RIGHT_COL_X, cy);
+        bool isHand = m_colorPickerOpen
+            ? IsColorPickerHandCursor(cx - RIGHT_COL_X, cy)
+            : ((cx < RIGHT_COL_X)
+                ? IsLeftColumnHandCursor(cx, cy)
+                : IsRightColumnHandCursor(cx - RIGHT_COL_X, cy));
 
         SetCursor(LoadCursor(nullptr, isHand ? IDC_HAND : IDC_ARROW));
         return TRUE;
@@ -2352,7 +2281,11 @@ LRESULT LightingStudioWindow::HandleMessage(HWND hWnd, UINT uMsg, WPARAM wParam,
         SetCapture(hWnd);
 
         bool handled = false;
-        if (x < RIGHT_COL_X)
+        if (m_colorPickerOpen)
+        {
+            handled = HandleColorPickerClick(x - RIGHT_COL_X, y);
+        }
+        else if (x < RIGHT_COL_X)
         {
             handled = HandleLeftColumnClick(x, y);
         }
@@ -2429,6 +2362,11 @@ LRESULT LightingStudioWindow::HandleMessage(HWND hWnd, UINT uMsg, WPARAM wParam,
         else if (m_dragState == DragState::BlendSlider)
         {
             UpdateBlendSlider(lx);
+            return 0;
+        }
+        else if (m_dragState == DragState::CardScaleSlider)
+        {
+            UpdateCardScaleSlider(lx);
             return 0;
         }
         if (m_providerMenuOpen)
