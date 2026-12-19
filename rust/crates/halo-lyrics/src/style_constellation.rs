@@ -584,7 +584,11 @@ pub mod gpu {
 
             // SAFETY: Valid active Direct2D RenderTarget + DeviceContext inside BeginDraw/EndDraw.
             unsafe {
-                frame.d2d_rt.Clear(Some(&self.clear_color()));
+                if !crate::coordinator::COVER_ART_BACKDROP_ACTIVE
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    frame.d2d_rt.Clear(Some(&self.clear_color()));
+                }
 
                 // Layer 1: Optional 20 ambient roaming 4-point diamond star sprites beneath constellation lines.
                 if self.flying_particles_enabled {
