@@ -91,8 +91,14 @@ private:
     void RenderLyricsSection();
     void RenderPlasmaSection();
     void RenderMediaCardSection();
+    void RenderColorPickerPopup();
     void RenderToggleSwitch(float x, float y, bool enabled);
     void UpdateLyricsArtworkBitmap();
+
+    float* GetActiveColorPtr() const;
+    const wchar_t* GetActiveColorTitle() const;
+    bool HandleColorPickerClick(float lx, float y);
+    bool IsColorPickerHandCursor(float lx, float y) const;
 
     bool HandleLeftColumnClick(float x, float y);
     bool HandleRightColumnClick(float lx, float y);
@@ -104,6 +110,7 @@ private:
     void UpdateBrightnessFromSlider(float mouseX);
     void UpdateAppearanceSlider(int sliderIndex, float mouseX);
     void UpdateBlendSlider(float mouseX);
+    void UpdateCardScaleSlider(float mouseX);
     void SelectColorSlot(int index);
     void SelectCardColorSlot(int index);
     void ResetDefaults();
@@ -132,6 +139,7 @@ private:
     int m_currentSection = 0;
     // Active Media Card color slot: 0 = Custom Color 1, 1 = Custom Color 2, 2 = Custom Color 3
     int m_cardActiveSlot = 0;
+    bool m_colorPickerOpen = false;
 
     // Direct2D & DirectWrite COM resources
     Microsoft::WRL::ComPtr<ID2D1Factory> m_d2dFactory;
@@ -162,10 +170,13 @@ private:
     static constexpr uint32_t WHEEL_SIZE = 136;
     static constexpr float WHEEL_RADIUS = 60.0f;
     static constexpr float WHEEL_CENTER_X = 220.0f;
-    static constexpr float WHEEL_CENTER_Y = 246.0f;
+    static constexpr float WHEEL_CENTER_Y = 268.0f;
 
-    static constexpr float CARD_WHEEL_CENTER_Y = 328.0f;
-    static constexpr float CARD_WHEEL_RADIUS   = 56.0f;
+    static constexpr float POPUP_LEFT   = 70.0f;
+    static constexpr float POPUP_TOP    = 148.0f;
+    static constexpr float POPUP_RIGHT  = 370.0f;
+    static constexpr float POPUP_BOTTOM = 414.0f;
+    static constexpr float POPUP_BRI_Y  = 344.0f;
 
     Microsoft::WRL::ComPtr<ID2D1Bitmap> m_wheelBitmap;
     Microsoft::WRL::ComPtr<ID2D1Bitmap> m_lyricsArtworkBitmap;
@@ -184,7 +195,8 @@ private:
         ThicknessSlider,
         GlowSlider,
         SpeedSlider,
-        BlendSlider
+        BlendSlider,
+        CardScaleSlider
     } m_dragState = DragState::None;
 
     POINT m_dragOffset = { 0, 0 };
