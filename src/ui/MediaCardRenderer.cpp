@@ -58,8 +58,8 @@ bool MediaCardRenderer::Initialize(HWND hWnd)
     // If backdrop sampling or shaders fail, m_useLiquidGlass falls back to Phase 4B procedural glass
     UINT dpi = GetDpiForWindow(hWnd);
     m_dpiScale = (dpi > 0) ? (static_cast<float>(dpi) / 96.0f) : 1.0f;
-    uint32_t margin = static_cast<uint32_t>(std::round(32.0f * CARD_SCALE * m_dpiScale));
-    m_backdropSampler.Initialize(m_d3dDevice.Get(), hWnd, CARD_WIDTH, CARD_HEIGHT, margin);
+    uint32_t margin = static_cast<uint32_t>(std::round(32.0f * m_cardScale * m_dpiScale));
+    m_backdropSampler.Initialize(m_d3dDevice.Get(), hWnd, m_cardWidth, m_cardHeight, margin);
     CreateLiquidGlassResources();
     CreateGlassmorphismResources();
 
@@ -195,8 +195,8 @@ bool MediaCardRenderer::CreateDeviceAndSwapChain([[maybe_unused]] HWND hWnd)
     if (FAILED(hr)) return false;
 
     DXGI_SWAP_CHAIN_DESC1 desc = {};
-    desc.Width = CARD_WIDTH;
-    desc.Height = CARD_HEIGHT;
+    desc.Width = m_cardWidth;
+    desc.Height = m_cardHeight;
     desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     desc.Stereo = FALSE;
     desc.SampleDesc.Count = 1;
@@ -578,6 +578,69 @@ bool MediaCardRenderer::CreateGlassmorphismResources()
     return SUCCEEDED(hr);
 }
 
+bool MediaCardRenderer::SetCardScale(float scale)
+{
+    const float clamped = std::clamp(std::isfinite(scale) ? scale : CARD_SCALE, MIN_CARD_SCALE, MAX_CARD_SCALE);
+    const uint32_t newW = std::max(1u, static_cast<uint32_t>(std::round(BASE_CARD_WIDTH * clamped)));
+    const uint32_t newH = std::max(1u, static_cast<uint32_t>(std::round(BASE_CARD_HEIGHT * clamped)));
+    if (newW == m_cardWidth && newH == m_cardHeight && std::abs(clamped - m_cardScale) < 0.001f)
+    {
+        return false;
+    }
+
+    m_cardScale = clamped;
+    m_cardWidth = newW;
+    m_cardHeight = newH;
+
+    if (!m_swapChain || !m_d3dDevice || !m_d2dContext)
+    {
+        return true;
+    }
+
+    m_d2dContext->SetTarget(nullptr);
+    m_d2dTargetBitmap.Reset();
+    m_renderTargetView.Reset();
+    if (m_d3dContext)
+    {
+        m_d3dContext->ClearState();
+    }
+
+    HRESULT hr = m_swapChain->ResizeBuffers(2, m_cardWidth, m_cardHeight, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+    if (FAILED(hr))
+    {
+        return false;
+    }
+
+    Microsoft::WRL::ComPtr<IDXGISurface> dxgiBackBuffer;
+    hr = m_swapChain->GetBuffer(0, IID_PPV_ARGS(&dxgiBackBuffer));
+    if (SUCCEEDED(hr))
+    {
+        D2D1_BITMAP_PROPERTIES1 bitmapProperties = D2D1::BitmapProperties1(
+            D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)
+        );
+        if (SUCCEEDED(m_d2dContext->CreateBitmapFromDxgiSurface(dxgiBackBuffer.Get(), &bitmapProperties, &m_d2dTargetBitmap)))
+        {
+            m_d2dContext->SetTarget(m_d2dTargetBitmap.Get());
+        }
+
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> backBufferTex;
+        if (SUCCEEDED(dxgiBackBuffer.As(&backBufferTex)))
+        {
+            m_d3dDevice->CreateRenderTargetView(backBufferTex.Get(), nullptr, &m_renderTargetView);
+        }
+    }
+
+    const uint32_t margin = static_cast<uint32_t>(std::round(32.0f * m_cardScale * m_dpiScale));
+    m_backdropSampler.Shutdown();
+    m_backdropSampler.Initialize(m_d3dDevice.Get(), m_hWnd, m_cardWidth, m_cardHeight, margin);
+    if (m_dcompDevice)
+    {
+        m_dcompDevice->Commit();
+    }
+    return true;
+}
+
 void MediaCardRenderer::RenderLiquidGlassPass([[maybe_unused]] const media::MediaTrackInfo& trackInfo, [[maybe_unused]] double currentTimeSec)
 {
     if (!m_d3dContext || !m_liquidPS || !m_renderTargetView || !m_liquidConstantBuffer || !m_backdropSampler.IsValid())
@@ -593,7 +656,7 @@ void MediaCardRenderer::RenderLiquidGlassPass([[maybe_unused]] const media::Medi
     m_d3dContext->OMSetRenderTargets(1, m_renderTargetView.GetAddressOf(), nullptr);
     m_d3dContext->ClearRenderTargetView(m_renderTargetView.Get(), clearColor);
 
-    D3D11_VIEWPORT vp = { 0.0f, 0.0f, static_cast<float>(CARD_WIDTH), static_cast<float>(CARD_HEIGHT), 0.0f, 1.0f };
+    D3D11_VIEWPORT vp = { 0.0f, 0.0f, static_cast<float>(m_cardWidth), static_cast<float>(m_cardHeight), 0.0f, 1.0f };
     m_d3dContext->RSSetViewports(1, &vp);
 
     // 3. Update constant buffer with Kyant0 liquid glass parameters (adapted for DPI)
@@ -603,19 +666,19 @@ void MediaCardRenderer::RenderLiquidGlassPass([[maybe_unused]] const media::Medi
         auto* cb = static_cast<LiquidGlassConstants*>(mapped.pData);
         float marginVal = static_cast<float>(m_backdropSampler.GetMargin());
 
-        cb->cardSize[0] = static_cast<float>(CARD_WIDTH);
-        cb->cardSize[1] = static_cast<float>(CARD_HEIGHT);
+        cb->cardSize[0] = static_cast<float>(m_cardWidth);
+        cb->cardSize[1] = static_cast<float>(m_cardHeight);
         cb->margin[0] = marginVal;
         cb->margin[1] = marginVal;
 
-        cb->cornerRadii[0] = 18.0f * CARD_SCALE;
-        cb->cornerRadii[1] = 18.0f * CARD_SCALE;
-        cb->cornerRadii[2] = 18.0f * CARD_SCALE;
-        cb->cornerRadii[3] = 18.0f * CARD_SCALE;
+        cb->cornerRadii[0] = 18.0f * m_cardScale;
+        cb->cornerRadii[1] = 18.0f * m_cardScale;
+        cb->cornerRadii[2] = 18.0f * m_cardScale;
+        cb->cornerRadii[3] = 18.0f * m_cardScale;
 
         // Approved physical optics parameters (scaled proportionally for 2.3x card)
-        cb->refractionHeight = 22.0f * CARD_SCALE;
-        cb->refractionAmount = -22.0f * CARD_SCALE;
+        cb->refractionHeight = 22.0f * m_cardScale;
+        cb->refractionAmount = -22.0f * m_cardScale;
         cb->depthEffect = 0.50f;
         cb->chromaticAberration = 0.40f;
         cb->highlightAngle = 0.785398f; // 45 deg in radians
@@ -640,7 +703,7 @@ void MediaCardRenderer::RenderLiquidGlassPass([[maybe_unused]] const media::Medi
         }
 
         // Frosted glass parameters: soft diffusion radius and milky translucent scatter
-        cb->frostAmount = 4.5f * CARD_SCALE;
+        cb->frostAmount = 4.5f * m_cardScale;
         cb->frostOpacity = 0.14f;
         cb->padding[0] = 0.0f;
         cb->padding[1] = 0.0f;
@@ -824,7 +887,7 @@ void MediaCardRenderer::RenderGlassmorphismPass([[maybe_unused]] double currentT
     }
 
     // 2. Precompute analytical Gaussian taps based on downsampled sigma
-    float effectiveBlur = 36.0f * CARD_SCALE * m_dpiScale;
+    float effectiveBlur = 36.0f * m_cardScale * m_dpiScale;
     float dsBlur = effectiveBlur * m_downsampleRatio;
     float sigma = std::max(dsBlur / 2.5f, 0.5f);
 
@@ -906,7 +969,7 @@ void MediaCardRenderer::RenderGlassmorphismPass([[maybe_unused]] double currentT
     m_d3dContext->OMSetRenderTargets(1, m_renderTargetView.GetAddressOf(), nullptr);
     m_d3dContext->ClearRenderTargetView(m_renderTargetView.Get(), clearColor);
 
-    D3D11_VIEWPORT cardVp = { 0.0f, 0.0f, static_cast<float>(CARD_WIDTH), static_cast<float>(CARD_HEIGHT), 0.0f, 1.0f };
+    D3D11_VIEWPORT cardVp = { 0.0f, 0.0f, static_cast<float>(m_cardWidth), static_cast<float>(m_cardHeight), 0.0f, 1.0f };
     m_d3dContext->RSSetViewports(1, &cardVp);
 
     if (SUCCEEDED(m_d3dContext->Map(m_glassmorphismConstantBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
@@ -914,15 +977,15 @@ void MediaCardRenderer::RenderGlassmorphismPass([[maybe_unused]] double currentT
         auto* cb = static_cast<GlassmorphismConstants*>(mapped.pData);
         float marginVal = static_cast<float>(m_backdropSampler.GetMargin());
 
-        cb->cardSize[0] = static_cast<float>(CARD_WIDTH);
-        cb->cardSize[1] = static_cast<float>(CARD_HEIGHT);
+        cb->cardSize[0] = static_cast<float>(m_cardWidth);
+        cb->cardSize[1] = static_cast<float>(m_cardHeight);
         cb->margin[0] = marginVal;
         cb->margin[1] = marginVal;
 
-        cb->cornerRadii[0] = 18.0f * CARD_SCALE;
-        cb->cornerRadii[1] = 18.0f * CARD_SCALE;
-        cb->cornerRadii[2] = 18.0f * CARD_SCALE;
-        cb->cornerRadii[3] = 18.0f * CARD_SCALE;
+        cb->cornerRadii[0] = 18.0f * m_cardScale;
+        cb->cornerRadii[1] = 18.0f * m_cardScale;
+        cb->cornerRadii[2] = 18.0f * m_cardScale;
+        cb->cornerRadii[3] = 18.0f * m_cardScale;
 
         cb->blurRadius = effectiveBlur;
         cb->tintOpacity = 0.38f;   // More translucent see-through frosted glass
@@ -955,7 +1018,7 @@ void MediaCardRenderer::RenderGlassmorphismPass([[maybe_unused]] double currentT
 void MediaCardRenderer::RenderSolidPass(const media::MediaTrackInfo& trackInfo)
 {
     m_d2dContext->BeginDraw();
-    m_d2dContext->SetTransform(D2D1::Matrix3x2F::Scale(CARD_SCALE, CARD_SCALE));
+    m_d2dContext->SetTransform(D2D1::Matrix3x2F::Scale(m_cardScale, m_cardScale));
     m_d2dContext->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f)); // Transparent canvas outside card
 
     // 1. Soft Penumbra / Drop Shadow below card
@@ -1391,8 +1454,8 @@ void MediaCardRenderer::DrawMinimizeButton(CardInteractiveElement hoveredElement
 
 CardInteractiveElement MediaCardRenderer::HitTest(int x, int y, double& outProgressFraction) const
 {
-    float fx = static_cast<float>(x) / CARD_SCALE;
-    float fy = static_cast<float>(y) / CARD_SCALE;
+    float fx = static_cast<float>(x) / m_cardScale;
+    float fy = static_cast<float>(y) / m_cardScale;
 
     D2D1_RECT_F prog = GetProgressBarRect();
     if (fx >= prog.left && fx <= prog.right && fy >= 64.0f && fy <= 88.0f)
@@ -1460,7 +1523,7 @@ void MediaCardRenderer::Render(const media::MediaTrackInfo& trackInfo,
 
         // Direct2D Foreground Elements Pass (Scaled 2.3x)
         m_d2dContext->BeginDraw();
-        m_d2dContext->SetTransform(D2D1::Matrix3x2F::Scale(CARD_SCALE, CARD_SCALE));
+        m_d2dContext->SetTransform(D2D1::Matrix3x2F::Scale(m_cardScale, m_cardScale));
 
         D2D1_ROUNDED_RECT cardRect = D2D1::RoundedRect(
             D2D1::RectF(0.5f, 0.5f, BASE_CARD_WIDTH - 0.5f, BASE_CARD_HEIGHT - 0.5f),
@@ -1475,7 +1538,7 @@ void MediaCardRenderer::Render(const media::MediaTrackInfo& trackInfo,
     {
         // Fallback for Glassmorphism if shader/backdrop sampler is unavailable
         m_d2dContext->BeginDraw();
-        m_d2dContext->SetTransform(D2D1::Matrix3x2F::Scale(CARD_SCALE, CARD_SCALE));
+        m_d2dContext->SetTransform(D2D1::Matrix3x2F::Scale(m_cardScale, m_cardScale));
         m_d2dContext->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
 
         // Soft Penumbra / Drop Shadow below card
@@ -1514,7 +1577,7 @@ void MediaCardRenderer::Render(const media::MediaTrackInfo& trackInfo,
 
         // Phase 4B.1: Direct2D Foreground Elements Pass (Scaled 2.3x)
         m_d2dContext->BeginDraw();
-        m_d2dContext->SetTransform(D2D1::Matrix3x2F::Scale(CARD_SCALE, CARD_SCALE));
+        m_d2dContext->SetTransform(D2D1::Matrix3x2F::Scale(m_cardScale, m_cardScale));
 
         // Subtle rounded edge highlight matching the exact card contour
         D2D1_ROUNDED_RECT cardRect = D2D1::RoundedRect(
@@ -1530,7 +1593,7 @@ void MediaCardRenderer::Render(const media::MediaTrackInfo& trackInfo,
     {
         // Fallback: Phase 4B Direct2D Procedural Glass Pipeline
         m_d2dContext->BeginDraw();
-        m_d2dContext->SetTransform(D2D1::Matrix3x2F::Scale(CARD_SCALE, CARD_SCALE));
+        m_d2dContext->SetTransform(D2D1::Matrix3x2F::Scale(m_cardScale, m_cardScale));
         m_d2dContext->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f)); // Fully transparent canvas
 
         // 1. Soft Penumbra / Drop Shadow below card
