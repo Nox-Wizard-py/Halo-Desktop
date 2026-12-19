@@ -1188,7 +1188,11 @@ pub mod gpu {
             let mut y = top + self.entry_spring.value;
             // SAFETY: All card transformations are reset before returning to the host.
             unsafe {
-                rt.Clear(Some(&self.clear_color()));
+                if !crate::coordinator::COVER_ART_BACKDROP_ACTIVE
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    rt.Clear(Some(&self.clear_color()));
+                }
                 rt.SetTransform(&camera);
                 for sc in &self.settled_cards {
                     y -= sc.h_dip + 16.0;
