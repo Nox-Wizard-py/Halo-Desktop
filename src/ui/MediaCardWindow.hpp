@@ -47,6 +47,7 @@ public:
     settings::CardMaterial GetCardMaterial() const noexcept { return m_renderer.GetCardMaterial(); }
     void SetSolidColorMode(settings::SolidColorMode mode) { m_renderer.SetSolidColorMode(mode); }
     void SetCustomColors(const float c1[4], const float c2[4], const float c3[4]) { m_renderer.SetCustomColors(c1, c2, c3); }
+    void SetCardScale(float scale);
     void SetOnMaterialChanged(std::function<void(settings::CardMaterial)> callback) { m_onMaterialChanged = std::move(callback); }
 
     // Renders the media card frame if visible
