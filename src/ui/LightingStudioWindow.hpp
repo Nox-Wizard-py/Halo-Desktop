@@ -69,6 +69,7 @@ public:
     void SetOnLyricsStyleChanged(std::function<void(settings::LyricsStyle, bool)> cb) { m_onLyricsStyleChanged = std::move(cb); }
     void SetOnProviderSelected(std::function<void(const std::string&)> cb) { m_onProviderSelected = std::move(cb); }
     void SetOnProviderMenuOpened(std::function<void()> cb) { m_onProviderMenuOpened = std::move(cb); }
+    void SetOnCoverArtBgToggled(std::function<void(bool)> cb) { m_onCoverArtBgToggled = std::move(cb); }
 
     // Helpers exposed cleanly for automated verification tests
     void AdjustLyricsOffsetMs(int deltaMs);
@@ -120,6 +121,7 @@ private:
     std::function<void(settings::LyricsStyle, bool)> m_onLyricsStyleChanged;
     std::function<void(const std::string&)> m_onProviderSelected;
     std::function<void()> m_onProviderMenuOpened;
+    std::function<void(bool)> m_onCoverArtBgToggled;
     media::RimPalette m_artworkPalette;
     LyricsPanelState m_lyricsState;
     uint64_t m_uploadedArtworkGen = 0;
