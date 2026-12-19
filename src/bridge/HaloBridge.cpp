@@ -529,6 +529,11 @@ bool HaloBridge::ProbeLyricsProviders() noexcept
     return halo_bridge_probe_lyrics_providers() == HALO_BRIDGE_OK;
 }
 
+bool HaloBridge::SetCoverArtBackdrop(bool enabled) noexcept
+{
+    return halo_bridge_set_cover_art_backdrop(enabled ? 1 : 0) == HALO_BRIDGE_OK;
+}
+
 HaloBridgeStatus HaloBridge::SubmitSyntheticLyrics(uint64_t trackGeneration,
                                                    HaloLyricsFormatKind formatKind,
                                                    const std::string& providerId,
