@@ -72,6 +72,7 @@ struct MediaCardConfig
     float customColor1[4] = { 0.12f, 0.22f, 0.35f, 1.0f }; // Slate Navy
     float customColor2[4] = { 0.18f, 0.12f, 0.28f, 1.0f }; // Deep Indigo
     float customColor3[4] = { 0.08f, 0.18f, 0.24f, 1.0f }; // Midnight Teal
+    float scale           = 1.8f; // [1.0, 3.0], default matches historical CARD_SCALE
 
     void ResetToDefaults()
     {
@@ -80,6 +81,7 @@ struct MediaCardConfig
         customColor1[0] = 0.12f; customColor1[1] = 0.22f; customColor1[2] = 0.35f; customColor1[3] = 1.0f;
         customColor2[0] = 0.18f; customColor2[1] = 0.12f; customColor2[2] = 0.28f; customColor2[3] = 1.0f;
         customColor3[0] = 0.08f; customColor3[1] = 0.18f; customColor3[2] = 0.24f; customColor3[3] = 1.0f;
+        scale = 1.8f;
     }
 
     bool Load(HKEY hParent = nullptr)
@@ -137,6 +139,15 @@ struct MediaCardConfig
         loadCol(L"CustomColor2", customColor2);
         loadCol(L"CustomColor3", customColor3);
 
+        dwSize = sizeof(dwVal);
+        if (RegQueryValueExW(hKey, L"Scale", nullptr, &dwType, reinterpret_cast<LPBYTE>(&dwVal), &dwSize) == ERROR_SUCCESS)
+        {
+            if (dwVal >= 100 && dwVal <= 300)
+            {
+                scale = static_cast<float>(dwVal) / 100.0f;
+            }
+        }
+
         if (shouldClose && hKey) RegCloseKey(hKey);
         return true;
     }
@@ -181,6 +192,9 @@ struct MediaCardConfig
         saveCol(L"CustomColor1", customColor1);
         saveCol(L"CustomColor2", customColor2);
         saveCol(L"CustomColor3", customColor3);
+
+        DWORD dwScale = static_cast<DWORD>(std::clamp(scale * 100.0f + 0.5f, 100.0f, 300.0f));
+        RegSetValueExW(hKey, L"Scale", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dwScale), sizeof(dwScale));
 
         if (shouldClose && hKey) RegCloseKey(hKey);
         return true;
