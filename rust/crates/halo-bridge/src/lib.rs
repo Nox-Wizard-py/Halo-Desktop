@@ -2071,6 +2071,22 @@ pub extern "C" fn halo_bridge_set_classic_enhanced(enabled: u8) -> i32 {
     })
 }
 
+/// Enables (`1`) or disables (`0`) blurred song cover art behind fullscreen lyrics styles.
+#[unsafe(no_mangle)]
+pub extern "C" fn halo_bridge_set_cover_art_backdrop(enabled: u8) -> i32 {
+    ffi_guard(|| {
+        let mailbox = match BRIDGE_STATE.lock() {
+            Ok(g) => match g.as_ref() {
+                Some(s) => s.mailbox.clone(),
+                None => return HaloBridgeStatus::NotInitialized,
+            },
+            Err(_) => return HaloBridgeStatus::Poisoned,
+        };
+        mailbox.set_cover_art_backdrop(enabled != 0);
+        HaloBridgeStatus::Ok
+    })
+}
+
 /// Legacy compatibility tick; the dedicated Rust overlay thread renders autonomously at render cadence.
 #[unsafe(no_mangle)]
 pub extern "C" fn halo_bridge_update_lyrics_overlay(_now_monotonic_ns: u64) -> i32 {
@@ -2271,15 +2287,11 @@ pub unsafe extern "C" fn halo_bridge_submit_track_artwork(
             if expected > MAX_ARTWORK_TEXTURE_BYTES || raw.pixels_len != expected {
                 return HaloBridgeStatus::InvalidArgument;
             }
-            if raw.source_width.min(raw.source_height)
-                < halo_lyrics::gpu_resources::MIN_SHARP_ARTWORK_DIM
-            {
-                None
-            } else {
-                // SAFETY: Validated non-null slice of `raw.pixels_len` bytes for synchronous copy.
-                let slice = unsafe { std::slice::from_raw_parts(raw.pixels_ptr, raw.pixels_len) };
-                Some(slice.to_vec())
-            }
+            // SAFETY: Validated non-null slice of `raw.pixels_len` bytes for synchronous copy.
+            // Pass <600px pixels through so the blurred cover-art backdrop can use them;
+            // ArtworkMetadataState still enforces MIN_SHARP_ARTWORK_DIM for SharpCover.
+            let slice = unsafe { std::slice::from_raw_parts(raw.pixels_ptr, raw.pixels_len) };
+            Some(slice.to_vec())
         } else {
             None
         };
