@@ -716,11 +716,31 @@ void TestLightingStudioAndSettingsPersistence()
             return MAKELPARAM(static_cast<int>(dx * scale + 0.5f), static_cast<int>(dy * scale + 0.5f));
         };
         notifyFired = false;
-        SendMessageW(hStudioWnd, WM_LBUTTONDOWN, MK_LBUTTON, lpDip(440.0f + 49.0f, 542.0f));
+        SendMessageW(hStudioWnd, WM_LBUTTONDOWN, MK_LBUTTON, lpDip(440.0f + 49.0f, 380.0f));
         if (!notifyFired || std::abs(cfgLoaded.edgeBlend - 0.0f) > 0.02f) std::abort();
-        SendMessageW(hStudioWnd, WM_MOUSEMOVE, MK_LBUTTON, lpDip(440.0f + 391.0f, 542.0f));
-        SendMessageW(hStudioWnd, WM_LBUTTONUP, 0, lpDip(440.0f + 391.0f, 542.0f));
+        SendMessageW(hStudioWnd, WM_MOUSEMOVE, MK_LBUTTON, lpDip(440.0f + 391.0f, 380.0f));
+        SendMessageW(hStudioWnd, WM_LBUTTONUP, 0, lpDip(440.0f + 391.0f, 380.0f));
         if (std::abs(cfgLoaded.edgeBlend - 1.0f) > 0.02f) std::abort();
+
+        // Color picker popup opens on swatch click and ESC closes popup without hiding Studio
+        SendMessageW(hStudioWnd, WM_LBUTTONDOWN, MK_LBUTTON, lpDip(440.0f + 220.0f, 149.0f));
+        SendMessageW(hStudioWnd, WM_LBUTTONUP, 0, lpDip(440.0f + 220.0f, 149.0f));
+        SendMessageW(hStudioWnd, WM_KEYDOWN, VK_ESCAPE, 0);
+        if (!studio.IsVisible()) std::abort();
+
+        // Media Card Size slider updates mediaCard.scale [1.0, 3.0] and persists to registry
+        SendMessageW(hStudioWnd, WM_LBUTTONDOWN, MK_LBUTTON, lpDip(440.0f + 318.0f, 68.0f));
+        SendMessageW(hStudioWnd, WM_LBUTTONUP, 0, lpDip(440.0f + 318.0f, 68.0f));
+        notifyFired = false;
+        SendMessageW(hStudioWnd, WM_LBUTTONDOWN, MK_LBUTTON, lpDip(440.0f + 38.0f, 426.0f));
+        if (!notifyFired || std::abs(cfgLoaded.mediaCard.scale - 1.0f) > 0.05f) std::abort();
+        SendMessageW(hStudioWnd, WM_MOUSEMOVE, MK_LBUTTON, lpDip(440.0f + 402.0f, 426.0f));
+        SendMessageW(hStudioWnd, WM_LBUTTONUP, 0, lpDip(440.0f + 402.0f, 426.0f));
+        if (std::abs(cfgLoaded.mediaCard.scale - 3.0f) > 0.05f) std::abort();
+        LightingConfig cfgScaleCheck;
+        if (!cfgScaleCheck.Load() || std::abs(cfgScaleCheck.mediaCard.scale - 3.0f) > 0.05f) std::abort();
+        cfgLoaded.mediaCard.scale = 1.8f;
+        cfgLoaded.Save();
     }
 
     // Re-opening while open maintains same handle and visibility (no duplicates)
