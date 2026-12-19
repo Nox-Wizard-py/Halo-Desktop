@@ -368,6 +368,8 @@ pub struct ArtworkMetadataState {
     mode: ArtworkDisplayMode,
     current_slot: Option<ArtworkCpuSlot>,
     previous_slot: Option<ArtworkCpuSlot>,
+    /// Fallback slot for `< 600px` covers used solely by the blurred cover-art backdrop.
+    backdrop_slot: Option<ArtworkCpuSlot>,
     stale_rejected_count: u64,
 }
 
@@ -380,6 +382,7 @@ impl Default for ArtworkMetadataState {
             mode: ArtworkDisplayMode::UnavailablePaletteScrim,
             current_slot: None,
             previous_slot: None,
+            backdrop_slot: None,
             stale_rejected_count: 0,
         }
     }
@@ -391,6 +394,7 @@ impl ArtworkMetadataState {
         if track_generation > self.active_track_generation {
             self.active_track_generation = track_generation;
             self.previous_slot = self.current_slot.take();
+            self.backdrop_slot = None;
             if self.mode == ArtworkDisplayMode::SharpCover {
                 self.mode = ArtworkDisplayMode::UnavailablePaletteScrim;
             }
@@ -410,6 +414,7 @@ impl ArtworkMetadataState {
         if sub.source_width.min(sub.source_height) < MIN_SHARP_ARTWORK_DIM {
             self.previous_slot = None;
             self.current_slot = None;
+            self.backdrop_slot = Self::decode_backdrop_slot(&sub);
             self.mode = if sub.source_width == 0 || sub.source_height == 0 {
                 ArtworkDisplayMode::UnavailablePaletteScrim
             } else {
@@ -421,6 +426,7 @@ impl ArtworkMetadataState {
         let Some(raw) = sub.pixels else {
             self.previous_slot = None;
             self.current_slot = None;
+            self.backdrop_slot = None;
             self.mode = ArtworkDisplayMode::UnavailablePaletteScrim;
             return false;
         };
@@ -455,6 +461,7 @@ impl ArtworkMetadataState {
         };
 
         self.previous_slot = self.current_slot.take();
+        self.backdrop_slot = None;
         self.current_slot = Some(ArtworkCpuSlot {
             track_generation: sub.track_generation,
             source_width: sub.source_width,
@@ -467,6 +474,35 @@ impl ArtworkMetadataState {
         true
     }
 
+    fn decode_backdrop_slot(sub: &ArtworkSubmission) -> Option<ArtworkCpuSlot> {
+        let raw = sub.pixels.as_ref()?;
+        if sub.decoded_width == 0
+            || sub.decoded_height == 0
+            || sub.decoded_width > MAX_ARTWORK_DIM
+            || sub.decoded_height > MAX_ARTWORK_DIM
+        {
+            return None;
+        }
+        let expected_len = checked_bgra_byte_len(sub.decoded_width, sub.decoded_height)?;
+        if expected_len > MAX_ARTWORK_TEXTURE_BYTES || raw.len() != expected_len {
+            return None;
+        }
+        let premul_bgra = match sub.format {
+            ArtworkPixelFormat::PremulBgra8 => raw.clone(),
+            ArtworkPixelFormat::StraightRgba8 => {
+                convert_rgba_to_premul_bgra(raw, sub.decoded_width, sub.decoded_height)?
+            }
+        };
+        Some(ArtworkCpuSlot {
+            track_generation: sub.track_generation,
+            source_width: sub.source_width,
+            source_height: sub.source_height,
+            width: sub.decoded_width,
+            height: sub.decoded_height,
+            premul_bgra,
+        })
+    }
+
     pub fn retire_crossfade_previous(&mut self) {
         self.previous_slot = None;
     }
@@ -474,6 +510,7 @@ impl ArtworkMetadataState {
     pub fn clear_all(&mut self) {
         self.previous_slot = None;
         self.current_slot = None;
+        self.backdrop_slot = None;
         self.mode = ArtworkDisplayMode::UnavailablePaletteScrim;
     }
 
@@ -518,6 +555,10 @@ impl ArtworkMetadataState {
 
     pub fn previous_cpu_slot(&self) -> Option<&ArtworkCpuSlot> {
         self.previous_slot.as_ref()
+    }
+
+    pub fn backdrop_cpu_slot(&self) -> Option<&ArtworkCpuSlot> {
+        self.current_slot.as_ref().or(self.backdrop_slot.as_ref())
     }
 }
 
@@ -1350,8 +1391,10 @@ pub mod gpu_services {
         meta: ArtworkMetadataState,
         current_bmp: Option<ID2D1Bitmap1>,
         previous_bmp: Option<ID2D1Bitmap1>,
+        backdrop_bmp: Option<ID2D1Bitmap1>,
         uploaded_gen: u64,
         uploaded_prev_gen: u64,
+        uploaded_backdrop_gen: u64,
         device_generation: u64,
     }
 
@@ -1369,8 +1412,10 @@ pub mod gpu_services {
             self.meta.notify_track_generation(track_generation);
             if track_generation > old_gen {
                 self.previous_bmp = self.current_bmp.take();
+                self.backdrop_bmp = None;
                 self.uploaded_prev_gen = self.uploaded_gen;
                 self.uploaded_gen = 0;
+                self.uploaded_backdrop_gen = 0;
             }
         }
 
@@ -1383,10 +1428,16 @@ pub mod gpu_services {
                     self.previous_bmp = None;
                     self.uploaded_gen = 0;
                     self.uploaded_prev_gen = 0;
+                    if self.meta.backdrop_slot.is_none() {
+                        self.backdrop_bmp = None;
+                        self.uploaded_backdrop_gen = 0;
+                    }
                 } else if prev_gen != self.meta.previous_slot.as_ref().map(|s| s.track_generation) {
                     self.previous_bmp = self.current_bmp.take();
+                    self.backdrop_bmp = None;
                     self.uploaded_prev_gen = self.uploaded_gen;
                     self.uploaded_gen = 0;
+                    self.uploaded_backdrop_gen = 0;
                 }
             }
             ok
@@ -1395,8 +1446,10 @@ pub mod gpu_services {
         pub fn invalidate_gpu(&mut self, new_device_gen: u64) {
             self.current_bmp = None;
             self.previous_bmp = None;
+            self.backdrop_bmp = None;
             self.uploaded_gen = 0;
             self.uploaded_prev_gen = 0;
+            self.uploaded_backdrop_gen = 0;
             self.device_generation = new_device_gen;
         }
 
@@ -1433,10 +1486,26 @@ pub mod gpu_services {
                 );
                 self.uploaded_prev_gen = slot.track_generation;
             }
+            if let Some(slot) = self.meta.backdrop_slot.as_ref()
+                && (self.backdrop_bmp.is_none() || self.uploaded_backdrop_gen != slot.track_generation)
+            {
+                self.backdrop_bmp = create_d2d_bitmap_from_premul_bgra(
+                    d2d_dc,
+                    slot.width,
+                    slot.height,
+                    &slot.premul_bgra,
+                    dpi,
+                );
+                self.uploaded_backdrop_gen = slot.track_generation;
+            }
         }
 
         pub fn current_bitmap(&self) -> Option<&ID2D1Bitmap1> {
             self.current_bmp.as_ref()
+        }
+
+        pub fn backdrop_bitmap(&self) -> Option<&ID2D1Bitmap1> {
+            self.current_bmp.as_ref().or(self.backdrop_bmp.as_ref())
         }
 
         pub fn previous_bitmap(&self) -> Option<&ID2D1Bitmap1> {
