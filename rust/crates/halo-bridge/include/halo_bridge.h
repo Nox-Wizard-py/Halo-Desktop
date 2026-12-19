@@ -475,6 +475,9 @@ int32_t halo_bridge_set_preferred_provider(HaloUtf8Slice provider_id);
 // Request a non-disruptive background availability probe for all roster providers on the active track.
 int32_t halo_bridge_probe_lyrics_providers(void);
 
+// Enable (1) or disable (0) blurred song cover art behind fullscreen lyrics styles.
+int32_t halo_bridge_set_cover_art_backdrop(uint8_t enabled);
+
 #ifdef __cplusplus
 }
 #endif
