@@ -361,6 +361,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         mediaCard.SetCustomColors(lightingConfig.mediaCard.customColor1,
                                   lightingConfig.mediaCard.customColor2,
                                   lightingConfig.mediaCard.customColor3);
+        mediaCard.SetCardScale(lightingConfig.mediaCard.scale);
         logFile << "[Halo] MediaCardWindow liquid glass mode: " << (useLiquidGlass ? "ENABLED" : "DISABLED (Fallback Glass)") << std::endl;
         if (showCard)
         {
@@ -379,6 +380,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         mediaCard.SetCustomColors(lightingConfig.mediaCard.customColor1,
                                   lightingConfig.mediaCard.customColor2,
                                   lightingConfig.mediaCard.customColor3);
+        mediaCard.SetCardScale(lightingConfig.mediaCard.scale);
     });
 
     mediaCard.SetOnMaterialChanged([&lightingConfig](lumn::settings::CardMaterial mat) {
