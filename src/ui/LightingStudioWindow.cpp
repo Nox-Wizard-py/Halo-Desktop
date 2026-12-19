@@ -812,6 +812,18 @@ void LightingStudioWindow::RenderLyricsSection()
     m_brushSolid->SetColor(D2D1::ColorF(0.45f, 0.47f, 0.55f, 1.0f));
     m_renderTarget->DrawText(syncSub, static_cast<UINT32>(wcslen(syncSub)), m_tfSmall.Get(), D2D1::RectF(24.0f, 366.0f, 416.0f, 384.0f), m_brushSolid.Get());
 
+    // Section D: Fullscreen background toggle (Black vs blurred song cover art)
+    m_brushSolid->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.08f));
+    m_renderTarget->DrawLine(D2D1::Point2F(24.0f, 396.0f), D2D1::Point2F(416.0f, 396.0f), m_brushSolid.Get(), 1.0f);
+    m_brushSolid->SetColor(D2D1::ColorF(0.92f, 0.94f, 0.98f, 1.0f));
+    m_renderTarget->DrawText(L"Cover Art Background", 20, m_tfLabel.Get(), D2D1::RectF(24.0f, 410.0f, 344.0f, 428.0f), m_brushSolid.Get());
+    m_brushSolid->SetColor(D2D1::ColorF(0.50f, 0.53f, 0.61f, 1.0f));
+    const wchar_t* coverSub = m_config->lyricsCoverArtBg
+        ? L"Showing song cover art behind fullscreen lyrics"
+        : L"Using solid fullscreen background";
+    m_renderTarget->DrawText(coverSub, static_cast<UINT32>(wcslen(coverSub)), m_tfSmall.Get(), D2D1::RectF(24.0f, 428.0f, 344.0f, 444.0f), m_brushSolid.Get());
+    RenderToggleSwitch(364.0f, 414.0f, m_config->lyricsCoverArtBg);
+
     // In-place Lyrics Provider dropdown overlay (drawn on top of Lyrics Studio controls when open).
     if (m_providerMenuOpen)
     {
@@ -1834,6 +1846,7 @@ void LightingStudioWindow::ResetDefaults()
     bool savedLyricsOn           = m_config->lyricsEnabled;
     auto savedLyricsStyle        = m_config->lyricsStyle;
     bool savedLyricsClassicEnh   = m_config->lyricsClassicEnhanced;
+    bool savedLyricsCoverArtBg   = m_config->lyricsCoverArtBg;
     int  savedLyricsOffset       = m_config->lyricsOffsetMs;
     bool prevEdgeOn              = m_config->edgeLightingEnabled;
 
@@ -1842,6 +1855,7 @@ void LightingStudioWindow::ResetDefaults()
     m_config->lyricsEnabled         = savedLyricsOn;
     m_config->lyricsStyle           = savedLyricsStyle;
     m_config->lyricsClassicEnhanced = savedLyricsClassicEnh;
+    m_config->lyricsCoverArtBg      = savedLyricsCoverArtBg;
     m_config->lyricsOffsetMs        = savedLyricsOffset;
 
     if (m_config->edgeLightingEnabled != prevEdgeOn && m_onEdgeLightingToggled)
@@ -1926,6 +1940,8 @@ bool LightingStudioWindow::IsLeftColumnHandCursor(float x, float y) const
     if (x >= 104.0f && x <= 408.0f && y >= 122.0f && y <= 148.0f) return true;
     // Master Lyrics toggle switch
     if (x >= 364.0f && x <= 416.0f && y >= 18.0f && y <= 42.0f) return true;
+    // Cover Art Background toggle switch
+    if (x >= 364.0f && x <= 416.0f && y >= 414.0f && y <= 438.0f) return true;
     // Lyrics Animation style chooser pill buttons
     if (HitTestLyricsStyleChoice(x, y) >= 0) return true;
     // Timing sync 5 buttons (-0.5s, -0.1s, 0.0s, +0.1s, +0.5s)
@@ -2032,6 +2048,19 @@ bool LightingStudioWindow::HandleLeftColumnClick(float x, float y)
     if (x >= 364.0f && x <= 416.0f && y >= 18.0f && y <= 42.0f)
     {
         ToggleLyricsEnabled();
+        return true;
+    }
+
+    // Cover Art Background toggle
+    if (x >= 364.0f && x <= 416.0f && y >= 414.0f && y <= 438.0f)
+    {
+        m_config->lyricsCoverArtBg = !m_config->lyricsCoverArtBg;
+        if (m_onCoverArtBgToggled)
+        {
+            m_onCoverArtBgToggled(m_config->lyricsCoverArtBg);
+        }
+        NotifyChanged();
+        InvalidateRect(m_hWnd, nullptr, FALSE);
         return true;
     }
 
