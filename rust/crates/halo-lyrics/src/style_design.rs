@@ -364,6 +364,15 @@ impl SongWidgetPlan {
     }
 }
 
+/// Keeps the latest already-sung non-empty line visible across no-vocal gaps and blank separators.
+fn resolved_display_index(doc: &LyricsDocument, frame: &crate::sync::SyncFrame) -> Option<usize> {
+    let idx = frame.primary_line_index.or(frame.previous_line_index)?;
+    doc.lines
+        .get(..=idx)?
+        .iter()
+        .rposition(|l| !l.text.trim().is_empty())
+}
+
 #[cfg(windows)]
 pub mod gpu {
     use super::*;
@@ -765,6 +774,7 @@ pub mod gpu {
         highlight: LineHighlightPlan,
         word_units: Vec<WordRevealUnit>,
         direction: f32,
+        is_held: bool,
     }
 
     struct SettledDesignCard {
@@ -848,7 +858,11 @@ pub mod gpu {
         }
 
         fn on_seek_or_offset(&mut self, eval: &SyncEvalResult) {
-            self.last_primary_idx = eval.frame.as_ref().and_then(|f| f.primary_line_index);
+            self.last_primary_idx = eval
+                .doc
+                .as_ref()
+                .zip(eval.frame.as_ref())
+                .and_then(|(d, f)| resolved_display_index(d, f));
             self.entry_spring.snap(0.0);
             self.active_age_sec = DESIGN_SPECULAR_SEC;
             self.hero_zoom = 1.0;
@@ -856,7 +870,11 @@ pub mod gpu {
 
         fn tick(&mut self, dt_sec: f32, eval: &SyncEvalResult) -> bool {
             let dt = clamp_dt(dt_sec);
-            let cur_primary = eval.frame.as_ref().and_then(|f| f.primary_line_index);
+            let cur_primary = eval
+                .doc
+                .as_ref()
+                .zip(eval.frame.as_ref())
+                .and_then(|(d, f)| resolved_display_index(d, f));
             if cur_primary != self.last_primary_idx {
                 self.last_primary_idx = cur_primary;
                 self.entry_spring.value = self
@@ -938,7 +956,7 @@ pub mod gpu {
                     "",
                 ));
             }
-            let (Some(plan), Some(active)) = (&self.plan, frame.primary_line_index) else {
+            let (Some(plan), Some(active)) = (&self.plan, resolved_display_index(doc, frame)) else {
                 return false;
             };
             let Some(current) = doc.lines.get(active) else {
@@ -1008,8 +1026,13 @@ pub mod gpu {
                 let h = layout.overall_bounds.height + top + bottom;
                 let x = if outgoing { left + stage - w } else { left };
                 let act = frame.active_lines.iter().find(|a| a.line_index == idx);
+                let is_held = act.is_none();
                 let progress = if idx == active {
-                    act.map_or(0.0, |a| a.line_progress.clamp(0.0, 1.0) as f32)
+                    if is_held {
+                        1.0
+                    } else {
+                        act.map_or(0.0, |a| a.line_progress.clamp(0.0, 1.0) as f32)
+                    }
                 } else {
                     0.94
                 };
@@ -1096,6 +1119,7 @@ pub mod gpu {
                         highlight,
                         word_units,
                         direction: if outgoing { 1.0 } else { -1.0 },
+                        is_held,
                     });
                     continue;
                 }
@@ -1151,6 +1175,14 @@ pub mod gpu {
 
         fn render(&mut self, frame: &mut RenderFrameContext<'_>, eval: &SyncEvalResult) {
             let Some(active) = &self.active_card else {
+                if !crate::coordinator::COVER_ART_BACKDROP_ACTIVE
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    // SAFETY: `frame.d2d_rt` is inside an active BeginDraw pass.
+                    unsafe {
+                        frame.d2d_rt.Clear(Some(&self.clear_color()));
+                    }
+                }
                 return;
             };
             let card = &active.card;
@@ -1241,7 +1273,9 @@ pub mod gpu {
                     ink.SetColor(&rgba(0x95d5ff, 0.98));
                     rt.DrawRoundedRectangle(&ring, &ink, 0.9, None);
                 }
-                let reveal = active.highlight.uses_word_tokens && !active.highlight.timing_inferred;
+                let reveal = active.highlight.uses_word_tokens
+                    && !active.highlight.timing_inferred
+                    && !active.is_held;
                 draw_whole_word_cached_layout(
                     rt,
                     frame.d2d_dc,
@@ -1250,7 +1284,16 @@ pub mod gpu {
                     &active.highlight,
                     &active.word_units,
                     eval.effective_position_ms,
-                    rgba(0xffffff, if reveal { 0.0 } else { 0.92 }),
+                    rgba(
+                        0xffffff,
+                        if reveal {
+                            0.0
+                        } else if active.is_held {
+                            1.0
+                        } else {
+                            0.92
+                        },
+                    ),
                     rgba(0xffffff, ease_out_quad(t).max(0.5)),
                 );
                 rt.SetTransform(&Matrix3x2::identity());
@@ -1421,5 +1464,30 @@ mod tests {
         );
         assert!(!plan.slot_for(12).is_widget());
         assert!(!plan.slot_for(4).is_widget());
+    }
+
+    #[test]
+    fn resolved_display_index_holds_last_non_empty_line_during_gaps() {
+        let mut doc = make_long_doc(4, 500);
+        doc.lines[2].text = "   ".into();
+        let mut frame = crate::sync::SyncFrame::empty(0, 0);
+
+        // Pre-intro: no primary or previous line yet.
+        assert_eq!(resolved_display_index(&doc, &frame), None);
+
+        // Active line resolves directly.
+        frame.primary_line_index = Some(1);
+        frame.previous_line_index = Some(0);
+        assert_eq!(resolved_display_index(&doc, &frame), Some(1));
+
+        // Mid-song instrumental gap holds previous line.
+        frame.primary_line_index = None;
+        frame.previous_line_index = Some(1);
+        assert_eq!(resolved_display_index(&doc, &frame), Some(1));
+
+        // Blank separator line falls back to the preceding non-empty line.
+        frame.primary_line_index = Some(2);
+        frame.previous_line_index = Some(1);
+        assert_eq!(resolved_display_index(&doc, &frame), Some(1));
     }
 }
