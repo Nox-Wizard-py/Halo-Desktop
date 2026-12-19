@@ -515,6 +515,32 @@ void MediaCardWindow::SetCardMaterial(settings::CardMaterial material)
     }
 }
 
+void MediaCardWindow::SetCardScale(float scale)
+{
+    if (!m_renderer.SetCardScale(scale) || !m_hWnd)
+    {
+        return;
+    }
+
+    const int newW = static_cast<int>(m_renderer.GetCardWidth());
+    const int newH = static_cast<int>(m_renderer.GetCardHeight());
+    RECT rc = {};
+    GetWindowRect(m_hWnd, &rc);
+    const int cx = (rc.left + rc.right) / 2;
+    const int cy = (rc.top + rc.bottom) / 2;
+    int newX = cx - newW / 2;
+    int newY = cy - newH / 2;
+
+    MONITORINFO mi = { sizeof(mi) };
+    if (GetMonitorInfoW(MonitorFromWindow(m_hWnd, MONITOR_DEFAULTTONEAREST), &mi))
+    {
+        newX = std::clamp<int>(newX, mi.rcWork.left, std::max<int>(mi.rcWork.left, mi.rcWork.right - newW));
+        newY = std::clamp<int>(newY, mi.rcWork.top, std::max<int>(mi.rcWork.top, mi.rcWork.bottom - newH));
+    }
+
+    SetWindowPos(m_hWnd, nullptr, newX, newY, newW, newH, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
 void MediaCardWindow::Render(double currentTimeSec)
 {
     if (!m_visible || !m_hWnd || !m_watcher)
@@ -662,7 +688,7 @@ LRESULT MediaCardWindow::HandleMessage(HWND hWnd, UINT uMsg, WPARAM wParam, LPAR
         if (m_isScrubbing)
         {
             D2D1_RECT_F prog = MediaCardRenderer::GetProgressBarRect();
-            float fx = static_cast<float>(x) / MediaCardRenderer::CARD_SCALE;
+            float fx = static_cast<float>(x) / m_renderer.GetCardScale();
             m_scrubFraction = std::clamp<double>(static_cast<double>(fx - prog.left) / (prog.right - prog.left), 0.0, 1.0);
         }
         m_hoveredElement = elem;
