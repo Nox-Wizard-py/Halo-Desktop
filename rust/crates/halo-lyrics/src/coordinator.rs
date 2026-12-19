@@ -27,6 +27,9 @@ pub struct TrackHeaderInfo {
     pub album: String,
 }
 
+/// Set while the coordinator has already drawn the album cover art behind a fullscreen renderer.
+pub static COVER_ART_BACKDROP_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 /// Result of one bounded `Resonance` synchronization query outside any render/GPU calls.
 #[derive(Debug, Clone)]
 pub struct SyncEvalResult {
@@ -226,6 +229,7 @@ mod win_coord {
         enabled: bool,
         style: LyricsRenderStyle,
         classic_enhanced: bool,
+        cover_art_backdrop: bool,
         mirage_selection: Option<MirageStyleSelection>,
         force_fallback: bool,
         fault_injection: GpuFaultInjection,
@@ -248,6 +252,7 @@ mod win_coord {
         enabled: bool,
         style: LyricsRenderStyle,
         classic_enhanced: bool,
+        cover_art_backdrop: bool,
         mirage_selection: Option<MirageStyleSelection>,
         force_fallback: bool,
         diagnostic_surface_active: bool,
@@ -277,6 +282,7 @@ mod win_coord {
                     enabled: false,
                     style: LyricsRenderStyle::Classic,
                     classic_enhanced: false,
+                    cover_art_backdrop: false,
                     mirage_selection: env_mirage,
                     force_fallback: forced_by_env,
                     fault_injection: GpuFaultInjection::None,
@@ -343,6 +349,15 @@ mod win_coord {
                 && st.classic_enhanced != enhanced
             {
                 st.classic_enhanced = enhanced;
+                self.signal_dirty_locked(&mut st);
+            }
+        }
+
+        pub fn set_cover_art_backdrop(&self, enabled: bool) {
+            if let Ok(mut st) = self.inner.lock()
+                && st.cover_art_backdrop != enabled
+            {
+                st.cover_art_backdrop = enabled;
                 self.signal_dirty_locked(&mut st);
             }
         }
@@ -467,6 +482,7 @@ mod win_coord {
                 enabled: st.enabled,
                 style: st.style,
                 classic_enhanced: st.classic_enhanced,
+                cover_art_backdrop: st.cover_art_backdrop,
                 mirage_selection: st.mirage_selection,
                 force_fallback: st.force_fallback,
                 diagnostic_surface_active: st.diagnostic_surface_active,
@@ -1124,6 +1140,7 @@ mod win_coord {
         eval: &SyncEvalResult,
         content: &OverlayContent,
         diagnostic_surface_active: bool,
+        cover_art_backdrop: bool,
         faults: &mut FaultInjectionController,
         qpc_freq: u64,
     ) -> PresentOutcome {
@@ -1196,6 +1213,115 @@ mod win_coord {
                     if let Some(r) = host_ref.renderer.as_mut()
                         && let Some(svc) = svc_ref.ensure_render_services()
                     {
+                        let mut drew_cover = false;
+                        if cover_art_backdrop && fullscreen {
+                            svc.artwork.ensure_gpu_bitmaps(d2d_dc, svc.device_generation, dpi);
+                            if let Some(bmp) = svc.artwork.backdrop_bitmap() {
+                                // SAFETY: Valid D2D device context & render target inside BeginDraw.
+                                unsafe {
+                                    use windows::Win32::Graphics::Direct2D::Common::{
+                                        D2D_RECT_F, D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                                    };
+                                    use windows::Win32::Graphics::Direct2D::{
+                                        CLSID_D2D1GaussianBlur,
+                                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                        D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
+                                        D2D1_INTERPOLATION_MODE_LINEAR,
+                                        D2D1_PROPERTY_TYPE_FLOAT, ID2D1Bitmap, ID2D1Image,
+                                    };
+                                    use windows::core::Interface;
+
+                                    d2d_rt.Clear(Some(&D2D1_COLOR_F {
+                                        r: 0.0,
+                                        g: 0.0,
+                                        b: 0.0,
+                                        a: 1.0,
+                                    }));
+                                    let bsz = bmp.GetSize();
+                                    let bw = bsz.width.max(1.0);
+                                    let bh = bsz.height.max(1.0);
+                                    let scale = (vp_dip.0 / bw).max(vp_dip.1 / bh);
+                                    let dw = bw * scale;
+                                    let dh = bh * scale;
+                                    let dst = D2D_RECT_F {
+                                        left: (vp_dip.0 - dw) * 0.5,
+                                        top: (vp_dip.1 - dh) * 0.5,
+                                        right: (vp_dip.0 + dw) * 0.5,
+                                        bottom: (vp_dip.1 + dh) * 0.5,
+                                    };
+                                    let blurred_ok = if let Ok(blur) =
+                                        d2d_dc.CreateEffect(&CLSID_D2D1GaussianBlur)
+                                        && let Ok(img) = bmp.cast::<ID2D1Image>()
+                                    {
+                                        blur.SetInput(0, &img, false);
+                                        let dev: f32 = 16.0;
+                                        let _ = blur.SetValue(
+                                            D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
+                                            D2D1_PROPERTY_TYPE_FLOAT,
+                                            &dev.to_le_bytes(),
+                                        );
+                                        if let Ok(out) = blur.GetOutput() {
+                                            let old_tf = {
+                                                let mut m =
+                                                    windows_numerics::Matrix3x2::identity();
+                                                d2d_rt.GetTransform(&mut m);
+                                                m
+                                            };
+                                            let tf = windows_numerics::Matrix3x2::scale(scale, scale)
+                                                * windows_numerics::Matrix3x2::translation(
+                                                    dst.left, dst.top,
+                                                );
+                                            d2d_rt.SetTransform(&(tf * old_tf));
+                                            d2d_dc.DrawImage(
+                                                &out,
+                                                None,
+                                                None,
+                                                D2D1_INTERPOLATION_MODE_LINEAR,
+                                                D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                                            );
+                                            d2d_rt.SetTransform(&old_tf);
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                    if !blurred_ok
+                                        && let Ok(base_bmp) = bmp.cast::<ID2D1Bitmap>()
+                                    {
+                                        d2d_rt.DrawBitmap(
+                                            &base_bmp,
+                                            Some(&dst),
+                                            1.0,
+                                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                            None,
+                                        );
+                                    }
+                                    if let Ok(scrim) = d2d_dc.CreateSolidColorBrush(
+                                        &D2D1_COLOR_F {
+                                            r: 0.0,
+                                            g: 0.0,
+                                            b: 0.0,
+                                            a: 0.45,
+                                        },
+                                        None,
+                                    ) {
+                                        d2d_rt.FillRectangle(
+                                            &D2D_RECT_F {
+                                                left: 0.0,
+                                                top: 0.0,
+                                                right: vp_dip.0,
+                                                bottom: vp_dip.1,
+                                            },
+                                            &scrim,
+                                        );
+                                    }
+                                    drew_cover = true;
+                                }
+                            }
+                        }
+                        COVER_ART_BACKDROP_ACTIVE.store(drew_cover, Ordering::Relaxed);
                         let mut fctx = RenderFrameContext {
                             d2d_factory: d2d_fac,
                             d2d_dc,
@@ -1205,6 +1331,7 @@ mod win_coord {
                             services: svc,
                         };
                         r.render(&mut fctx, eval);
+                        COVER_ART_BACKDROP_ACTIVE.store(false, Ordering::Relaxed);
                     }
                 },
             );
@@ -1295,6 +1422,7 @@ mod win_coord {
         let mut current = initial_state;
         let mut was_hidden = true;
         let mut was_diag_surface = false;
+        let mut was_cover_backdrop = false;
 
         while !current.shutdown_requested {
             pump_win32_messages();
@@ -1304,9 +1432,11 @@ mod win_coord {
                 mirage_host.notify_dpi(96.0, (1920.0, 1080.0));
             }
 
-            if let Some(art) = current.pending_artwork.take() {
-                services.artwork.submit(art);
-            }
+            let artwork_updated = if let Some(art) = current.pending_artwork.take() {
+                services.artwork.submit(art)
+            } else {
+                false
+            };
 
             let fault_dirty = current.new_fault.is_some();
             if let Some(new_fault) = current.new_fault {
@@ -1538,10 +1668,14 @@ mod win_coord {
 
             let diag_toggled = current.diagnostic_surface_active != was_diag_surface;
             was_diag_surface = current.diagnostic_surface_active;
+            let cover_toggled = current.cover_art_backdrop != was_cover_backdrop;
+            was_cover_backdrop = current.cover_art_backdrop;
 
             let need_present = display_dirty
                 || fault_dirty
                 || diag_toggled
+                || cover_toggled
+                || artwork_updated
                 || mode_switched
                 || mirage_line_changed
                 || mirage_anim_active
@@ -1584,6 +1718,7 @@ mod win_coord {
                         &eval,
                         &content,
                         current.diagnostic_surface_active,
+                        current.cover_art_backdrop,
                         &mut faults,
                         qpc_freq,
                     );
@@ -1619,6 +1754,7 @@ mod win_coord {
                                         &eval,
                                         &content,
                                         current.diagnostic_surface_active,
+                                        current.cover_art_backdrop,
                                         &mut faults,
                                         qpc_freq,
                                     );
@@ -1789,6 +1925,7 @@ mod win_coord {
             }
         }
         pub fn set_classic_enhanced(&self, _enhanced: bool) {}
+        pub fn set_cover_art_backdrop(&self, _enabled: bool) {}
         pub fn set_force_fallback(&self, _force: bool) {}
         pub fn set_mirage_diagnostic_selection(&self, _sel: Option<MirageStyleSelection>) {}
         pub fn inject_fault(&self, _fault: GpuFaultInjection) {}
