@@ -728,7 +728,11 @@ pub mod gpu {
 
             // SAFETY: Valid D2D target & device context within active BeginDraw.
             unsafe {
-                frame.d2d_rt.Clear(Some(&rgba(0, 1.0)));
+                if !crate::coordinator::COVER_ART_BACKDROP_ACTIVE
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    frame.d2d_rt.Clear(Some(&rgba(0, 1.0)));
+                }
                 for (x, y, base, palette) in [
                     (0.36, 0.27, 0x0b3a48, hot_rgba),
                     (0.64, 0.50, 0x29143a, deep_rgba),
