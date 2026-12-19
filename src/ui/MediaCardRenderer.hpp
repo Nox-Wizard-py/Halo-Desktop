@@ -86,8 +86,15 @@ public:
     static constexpr uint32_t BASE_CARD_WIDTH = 380;
     static constexpr uint32_t BASE_CARD_HEIGHT = 140;
     static constexpr float CARD_SCALE = 1.8f;
+    static constexpr float MIN_CARD_SCALE = 1.0f;
+    static constexpr float MAX_CARD_SCALE = 3.0f;
     static constexpr uint32_t CARD_WIDTH = static_cast<uint32_t>(BASE_CARD_WIDTH * CARD_SCALE);   // 684
     static constexpr uint32_t CARD_HEIGHT = static_cast<uint32_t>(BASE_CARD_HEIGHT * CARD_SCALE); // 252
+
+    bool SetCardScale(float scale);
+    float GetCardScale() const noexcept { return m_cardScale; }
+    uint32_t GetCardWidth() const noexcept { return m_cardWidth; }
+    uint32_t GetCardHeight() const noexcept { return m_cardHeight; }
 
     MediaCardRenderer();
     ~MediaCardRenderer();
@@ -227,6 +234,9 @@ private:
     render::BackdropSampler m_backdropSampler;
     bool m_useLiquidGlass = true;
     float m_dpiScale = 1.0f;
+    float m_cardScale = CARD_SCALE;
+    uint32_t m_cardWidth = CARD_WIDTH;
+    uint32_t m_cardHeight = CARD_HEIGHT;
 
     // Glassmorphism D3D11 Shaders & Resources (Phase REA: Separable Gaussian)
     Microsoft::WRL::ComPtr<ID3D11VertexShader> m_glassmorphismVS;
