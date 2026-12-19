@@ -289,6 +289,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     {
         rustBridge.SetLyricsStyle(static_cast<int32_t>(lightingConfig.lyricsStyle));
         rustBridge.SetClassicEnhanced(lightingConfig.lyricsClassicEnhanced);
+        rustBridge.SetCoverArtBackdrop(lightingConfig.lyricsCoverArtBg);
         rustBridge.SetLyricsOffsetMs(lightingConfig.lyricsOffsetMs);
         rustBridge.SetLyricsEnabled(lyricsSessionAllowed && lightingConfig.lyricsEnabled);
     }
@@ -488,6 +489,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         if (rustBridgeInitialized)
         {
             rustBridge.SetPreferredProvider(providerId);
+            rustBridge.UpdateLyricsOverlay();
+        }
+    });
+    lightingStudio.SetOnCoverArtBgToggled([&rustBridge, rustBridgeInitialized](bool enabled) {
+        if (rustBridgeInitialized)
+        {
+            rustBridge.SetCoverArtBackdrop(enabled);
             rustBridge.UpdateLyricsOverlay();
         }
     });
